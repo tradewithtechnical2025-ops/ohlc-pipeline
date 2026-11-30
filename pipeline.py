@@ -8,7 +8,8 @@ OHLC source: today's candle — Finedge v2/quote (run_today; Upstox for the stoc
              a stock with no Upstox candle dated today gets none);
              run_today also spots corporate actions (Finedge's previous close ≠ ours) and rebuilds those
              stocks' history from Finedge + scales their ATH;
-             missed days — Upstox (run_daily);
+             missed days — Upstox (run_daily), which also re-writes the previous session's and today's
+             candles from Upstox's historical API (official close), and run_today then keeps them;
              history — Finedge v2/daily-quotes (adjusted for splits, bonus, rights, demergers):
              run_full, backfill_missing, a new stock's deep backfill in run_daily.
              OHLC_HIST_SOURCE=upstox switches history back to Upstox; a symbol Finedge has no data for
@@ -1057,6 +1058,10 @@ async def run_daily() -> None:
                 _fetch_for(existing, prev),   # the new day: Upstox
             )
             fetched = {sym: c for sym, c in [*backfill_results, *incremental_results] if c}
+            # The previous session's and today's candles from Upstox's historical API carry the exchange's
+            # official close: they REPLACE what is stored for those days (e.g. a quote candle whose close
+            # was the LTP), like pipeline_chart.py "daily". A deep backfill still only adds missing days.
+            refresh = {sym for sym, c in incremental_results if c}
             log.info(f"✓ {len(fetched)} fetched  ✗ {len(live) - len(fetched)} no data")
 
             pruned = [s for s in list(all_data) if s not in live]
@@ -1064,11 +1069,20 @@ async def run_daily() -> None:
             if pruned: log.info(f"🗑  Pruned {len(pruned)} stocks")
 
             total_new = 0; delta = {}
+            refreshed = 0
             for sym, candles in fetched.items():
-                total_new += merge_candles_into(all_data, sym, candles, cutoff)
+                if sym in refresh:
+                    have = set((all_data.get(sym) or {}).get("d") or [])
+                    for c in candles:
+                        if c["d"] < cutoff: continue
+                        if c["d"] in have: refreshed += 1
+                        else: total_new += 1
+                        upsert_candle(all_data, sym, c)
+                else:
+                    total_new += merge_candles_into(all_data, sym, candles, cutoff)
                 today_c = next((c for c in candles if c["d"] == today), None)
                 if today_c: delta[sym] = today_c
-            log.info(f"Merged: {total_new} new  Delta: {len(delta)}")
+            log.info(f"Merged: {total_new} new  Refreshed (official close): {refreshed}  Delta: {len(delta)}")
             dropped = apply_rolling_window(all_data, cutoff)
             log.info(f"Rolling: dropped {dropped} old candles")
 
@@ -1206,6 +1220,17 @@ async def run_today() -> None:
                 _, prev_close = _finedge_today_candles(quotes, today)
                 log.info(f"Upstox today candles: {len(fetched)} of {len(all_ikeys)}; previous closes: {len(prev_close)}")
             log.info(f"Fetched today candles: {len(fetched)}")
+            # A today candle already stored from Upstox's historical API ("daily" runs first in the workflow)
+            # has the official close; a quote's close is the last traded price. Keep the stored one.
+            kept = 0
+            for sym in list(fetched):
+                s0 = all_data.get(sym)
+                if s0 and s0.get("d") and str(s0["d"][-1])[:10] == today:
+                    i0 = len(s0["d"]) - 1
+                    fetched[sym] = {"d": today, **{k: s0[k][i0] for k in ("o", "h", "l", "c", "v", "oi") if k in s0}}
+                    fetched[sym].setdefault("oi", 0)
+                    kept += 1
+            if kept: log.info(f"Kept {kept} today candle(s) already stored from the historical API (official close)")
 
             if not fetched:
                 log.warning("⚠ No candles fetched — market may be closed or API issue")
