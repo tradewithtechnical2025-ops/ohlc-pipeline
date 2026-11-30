@@ -6,10 +6,12 @@ OHLC source: today's candle — Finedge v2/quote (run_today; Upstox for the stoc
              whose close is the exchange's official close after ~4 PM IST — Finedge's quote close is the LTP —
              with Finedge's quote still read for the previous close used by the corporate-action check;
              a stock with no Upstox candle dated today gets none);
+             then today's candle is replaced by Upstox's v3 intraday 'days/1' candle (official close the
+             same evening; OHLC_TODAY_INTRADAY=0 turns it off);
              run_today also spots corporate actions (Finedge's previous close ≠ ours) and rebuilds those
              stocks' history from Finedge + scales their ATH;
              missed days — Upstox (run_daily), which also re-writes the previous session's and today's
-             candles from Upstox's historical API (official close), and run_today then keeps them;
+             candles from Upstox's historical API (official close);
              history — Finedge v2/daily-quotes (adjusted for splits, bonus, rights, demergers):
              run_full, backfill_missing, a new stock's deep backfill in run_daily.
              OHLC_HIST_SOURCE=upstox switches history back to Upstox; a symbol Finedge has no data for
@@ -113,6 +115,7 @@ FINEDGE_HIST_CONCURRENCY = 3
 FINEDGE_HIST_DELAY       = 0.3
 OHLC_HIST_SOURCE         = os.environ.get("OHLC_HIST_SOURCE", "finedge").strip().lower()
 OHLC_TODAY_SOURCE        = os.environ.get("OHLC_TODAY_SOURCE", "finedge").strip().lower()
+OHLC_TODAY_INTRADAY      = os.environ.get("OHLC_TODAY_INTRADAY", "1").strip() not in ("0", "false", "no", "")
 CORP_ACTION_TOL          = 0.02    # Finedge previous close vs our last close: more than 2% apart = corporate action
 
 # ── Finedge daily-OHLC (standalone system — does NOT touch Upstox OHLC) ──
@@ -479,6 +482,35 @@ async def fetch_ohlc(client, sem, sym, instrument_key, from_date, to_date):
 
     if not all_candles: return sym, None
     return sym, sorted(all_candles.values(), key=lambda x: x["d"])
+
+
+async def fetch_upstox_today(client, sem, sym, instrument_key, today):
+    """Today's daily candle from Upstox's v3 intraday API (unit 'days', interval 1): available the same
+    evening with the exchange's official close (a quote's close is the last traded price, and the
+    historical-candle API has today's candle only the next day). -> (sym, candle or None)."""
+    url = f"https://api.upstox.com/v3/historical-candle/intraday/{instrument_key}/days/1"
+    for attempt in range(RETRY):
+        async with sem:
+            await asyncio.sleep(RATE_DELAY)
+            try:
+                r = await client.get(url, headers=_upstox_headers(), timeout=30)
+            except httpx.RequestError as e:
+                log.warning(f"{sym}: intraday network error ({e}), retry {attempt+1}")
+                await asyncio.sleep(2 ** attempt); continue
+        if r.status_code == 401: log.error("❌ UPSTOX_TOKEN invalid"); sys.exit(1)
+        if r.status_code == 429:
+            await asyncio.sleep(30 * (attempt + 1)); continue
+        if r.status_code in (502, 503, 504): await asyncio.sleep(2 ** attempt); continue
+        if r.status_code != 200: return sym, None
+        try: rows = (r.json().get("data") or {}).get("candles") or []
+        except Exception: return sym, None
+        for row in rows:
+            if str(row[0])[:10] != today or row[4] is None: continue
+            o, h, l, c = row[1], row[2], row[3], row[4]
+            if min(o, h, l, c) <= 0: continue
+            return sym, {"d": today, "o": o, "h": max(h, o, c), "l": min(l, o, c), "c": c, "v": row[5] or 0, "oi": 0}
+        return sym, None
+    return sym, None
 
 
 def _finedge_hist_date(v):
@@ -1220,17 +1252,15 @@ async def run_today() -> None:
                 _, prev_close = _finedge_today_candles(quotes, today)
                 log.info(f"Upstox today candles: {len(fetched)} of {len(all_ikeys)}; previous closes: {len(prev_close)}")
             log.info(f"Fetched today candles: {len(fetched)}")
-            # A today candle already stored from Upstox's historical API ("daily" runs first in the workflow)
-            # has the official close; a quote's close is the last traded price. Keep the stored one.
-            kept = 0
-            for sym in list(fetched):
-                s0 = all_data.get(sym)
-                if s0 and s0.get("d") and str(s0["d"][-1])[:10] == today:
-                    i0 = len(s0["d"]) - 1
-                    fetched[sym] = {"d": today, **{k: s0[k][i0] for k in ("o", "h", "l", "c", "v", "oi") if k in s0}}
-                    fetched[sym].setdefault("oi", 0)
-                    kept += 1
-            if kept: log.info(f"Kept {kept} today candle(s) already stored from the historical API (official close)")
+            # Official close the same day: Upstox v3 intraday "days/1" candle replaces the quote's candle
+            # (the quote's close is the last traded price). OHLC_TODAY_INTRADAY=0 turns this off.
+            if OHLC_TODAY_INTRADAY:
+                isem = asyncio.Semaphore(CONCURRENCY)
+                got = await asyncio.gather(*[fetch_upstox_today(client, isem, s, k, today) for s, k in all_ikeys.items()])
+                n_int = 0
+                for s, c in got:
+                    if c: fetched[s] = c; n_int += 1
+                log.info(f"Upstox intraday day candles (official close): {n_int} of {len(all_ikeys)}")
 
             if not fetched:
                 log.warning("⚠ No candles fetched — market may be closed or API issue")
