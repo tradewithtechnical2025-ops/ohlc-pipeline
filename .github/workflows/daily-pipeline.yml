@@ -13,6 +13,9 @@ env:
   TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
   TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
   TELEGRAM_PUBLIC_CHAT_ID: ${{ secrets.TELEGRAM_PUBLIC_CHAT_ID }}
+  # Today's candle from Upstox (its close is the official close after ~4 PM IST; Finedge's quote close is the LTP).
+  # History (full load, new listings, corporate-action rebuilds) stays on Finedge.
+  OHLC_TODAY_SOURCE:  upstox
 jobs:
   pipeline:
     runs-on: ubuntu-latest
