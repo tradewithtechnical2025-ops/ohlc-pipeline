@@ -2,7 +2,10 @@
 """
 NSE OHLC + Fundamentals Pipeline — GitHub Actions
 OHLC source: today's candle — Finedge v2/quote (run_today; Upstox for the stocks Finedge has no
-             candle for today, e.g. a Muhurat session; OHLC_TODAY_SOURCE=upstox = Upstox only);
+             candle for today, e.g. a Muhurat session; OHLC_TODAY_SOURCE=upstox = today's candle from Upstox,
+             whose close is the exchange's official close after ~4 PM IST — Finedge's quote close is the LTP —
+             with Finedge's quote still read for the previous close used by the corporate-action check;
+             a stock with no Upstox candle dated today gets none);
              run_today also spots corporate actions (Finedge's previous close ≠ ours) and rebuilds those
              stocks' history from Finedge + scales their ATH;
              missed days — Upstox (run_daily);
@@ -588,11 +591,21 @@ async def run_finedge_hist_test(symbols) -> None:
                          (f"; first different {next(d for d, r in ratios if abs(r - 1) >= 0.002)} (ratio {next(r for d, r in ratios if abs(r - 1) >= 0.002):.4f})" if diff else ""))
 
 
+def _upstox_ts_day(ts):
+    """Upstox candle 'ts' (epoch ms or s) -> 'YYYY-MM-DD' in IST, or None."""
+    try:
+        v = float(ts)
+        return datetime.fromtimestamp(v / (1000 if v > 1e12 else 1), ZoneInfo("Asia/Kolkata")).date().isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 async def fetch_ohlc_bulk(client, ikey_map: dict[str, str], batch_size=500) -> dict[str, dict]:
     """
     Upstox OHLC Quotes V3 — bulk fetch live OHLC for all stocks in 1-3 calls.
     ikey_map: {symbol → instrument_key}
     Returns: {symbol → candle_dict}
+    A live candle whose 'ts' is not today (stock not traded today) is left out.
     """
     today = today_ist()
     url = "https://api.upstox.com/v3/market-quote/ohlc"
@@ -654,6 +667,8 @@ async def fetch_ohlc_bulk(client, ikey_map: dict[str, str], batch_size=500) -> d
 
                 live = quote.get("live_ohlc") or {}
                 if not live: continue
+                lday = _upstox_ts_day(live.get("ts"))
+                if lday and lday != today: continue      # no trade today: never stamp an old candle as today
                 o = live.get("open"); h = live.get("high")
                 l = live.get("low");  c = live.get("close")
                 vol = live.get("volume") or quote.get("volume") or 0
@@ -1179,10 +1194,17 @@ async def run_today() -> None:
                 elif missing:
                     log.info(f"No candle today for {len(missing)} stock(s) (not traded / suspended): {sorted(missing)[:10]}")
             else:
-                fetched, all_data = await asyncio.gather(
+                # Upstox: the live candle's close is the exchange's official close once it is out (run after ~4 PM IST).
+                # Finedge's quote is still read, only for its previous close (worked out from change %, against the
+                # exchange's adjusted previous close): the corporate-action check below keeps working, and the
+                # history it rebuilds still comes from Finedge.
+                fetched, all_data, quotes = await asyncio.gather(
                     fetch_ohlc_bulk(client, all_ikeys),
                     download_all_chunks(client),
+                    fetch_finedge_quotes_all(client, sorted(all_ikeys)),
                 )
+                _, prev_close = _finedge_today_candles(quotes, today)
+                log.info(f"Upstox today candles: {len(fetched)} of {len(all_ikeys)}; previous closes: {len(prev_close)}")
             log.info(f"Fetched today candles: {len(fetched)}")
 
             if not fetched:
@@ -3157,13 +3179,7 @@ def _build_screener_feed(all_data, classification, rs_data, mswing_data,
         high52=max(w52_highs) if w52_highs else None; low52=min(w52_lows) if w52_lows else None
         whd52=round((ltp-high52)/high52*100,2) if high52 else None
         wld52=round((ltp-low52)/low52*100,2) if low52 else None
-        # New 52-week high / low = today's high (low) reached the highest high (lowest low) of the earlier
-        # sessions of the same 365-day window, like NSE's 52-week high list. (Before: the close had to be at or
-        # above a 52W high that already included today's high, so only stocks closing at the day's high counted.)
-        prior_h=[v for v in highs[w52_start:-1] if v is not None]; prior_l=[v for v in lows[w52_start:-1] if v is not None]
-        traded_today=closes[-1] is not None
-        new_52wh=bool(traded_today and prior_h and highs[-1] is not None and highs[-1]>=max(prior_h))
-        new_52wl=bool(traded_today and prior_l and lows[-1] is not None and lows[-1]<=min(prior_l))
+        new_52wh=bool(high52 and ltp>=high52); new_52wl=bool(low52 and ltp<=low52)
         avg_vol20=sum(v for v in volumes[-21:-1] if v)/20 if n>=21 else None
         avg_vol50=sum(v for v in volumes[-51:-1] if v)/50 if n>=51 else None
         rvol=round(vol/avg_vol20,2) if avg_vol20 and vol else None
@@ -8445,8 +8461,6 @@ async def _pr_send_document(client, chat_id, filename, data, caption=None):
 
 # ══════════════════════════════════════════════════════════════
 # WATCHLIST ALERTS v3 — a user's screener watchlist on Telegram (Pro), run inside preset_alerts
-# v4: a Script Scan saved with "Any of them" names the signal(s) that fired per stock (↳ lines, CSV Signals column);
-#     the alert card can tick which of its signals alert (item 'sig': [titles]; none = all).
 # The Worker stores one row per watchlist (kind = 'watchlist', snap = {v, wl, syms, ev}); ev.scans holds up to
 # 5 of the user's own scans / presets ({t: 'scan'|'preset', id, name, snap}). After market close the digest lists
 # the watched stocks that match them TODAY (no comparison with the previous session):
@@ -8479,7 +8493,7 @@ _WL_TWTS_JS = """async (job) => {
   try {
     if (!window.TWTScan || !window.TWTScan.scanDef) return { ok: false, err: 'Script Scan is not on this screener page' };
     var r = await window.TWTScan.scanDef(job.def, { syms: job.syms, timeoutMs: job.timeout * 1000, asOf: null });
-    return { ok: true, set: Object.keys((r && r.set) || {}), fired: (r && r.fired) || {}, total: r ? r.total : 0, errors: r ? r.errors : 0 };
+    return { ok: true, set: Object.keys((r && r.set) || {}), total: r ? r.total : 0, errors: r ? r.errors : 0 };
   } catch (e) { return { ok: false, err: String((e && e.message) || e) }; }
 }"""
 
@@ -8499,9 +8513,7 @@ def _wl_twts_def(it):
 
 def _wl_message(a, day, groups, n_match, total):
     """Same layout as the preset alert: one <code> block per scan / preset with NSE:SYM,BSE:SYM,... (one tap
-    copies them, and the comma list imports straight into a watchlist). groups: [(scan name, [state rows], sig)];
-    sig (Script Scan saved with "Any of them"): {symbol: [alertcondition titles that fired]} -> under the list one
-    line per signal ("↳ Breakout: RELIANCE, TCS"), else None.
+    copies them, and the comma list imports straight into a watchlist). groups: [(scan name, [state rows])].
     Long lists are cut to fit Telegram's 4096 characters; then the CSV file has everything."""
     name = _pr_esc(a.get("pname") or a.get("name") or "Watchlist")
     head = [f"🔔 <b>Watchlist · {name}</b> · {_wl_day_txt(day)}",
@@ -8512,18 +8524,15 @@ def _wl_message(a, day, groups, n_match, total):
         except ValueError: pass
     if a.get("msg"): tail += ["", f"📝 {_pr_esc(a['msg'])}"]
     tail += ["", f'<a href="{PR_SITE_URL}{PR_SCREENER_PATH}">Open the screener on TradeWithTech</a>']
-    lists = [(label, [r[15] for r in rows], _wl_by_signal(rows, sig)) for label, rows, sig in groups if rows]
+    lists = [(label, [r[15] for r in rows]) for label, rows in groups if rows]
 
     def build(cap):
         out = list(head)
-        for label, syms, by_sig in lists:
+        for label, syms in lists:
             shown = syms[:cap]
             more = len(syms) - len(shown)
             out += ["", f"{_pr_esc(label)} ({len(syms)})",
                     "<code>" + _pr_esc(",".join(shown)) + "</code>" + (f"  +{more} more (CSV)" if more else "")]
-            for title, names in by_sig:   # which alertcondition() fired, per signal
-                cut = names[:cap]
-                out.append(f"↳ {_pr_esc(title)}: {_pr_esc(', '.join(cut))}" + (f" +{len(names) - len(cut)}" if len(names) > len(cut) else ""))
         return "\n".join(out + [""] + tail)
     cap = 2000
     text = build(cap)
@@ -8533,27 +8542,16 @@ def _wl_message(a, day, groups, n_match, total):
     return text
 
 
-def _wl_by_signal(rows, sig):
-    """[(alertcondition title, [symbols])] of a Script Scan group (in the order the titles first appear), or []."""
-    if not sig: return []
-    by = {}
-    for r in rows:
-        for t in sig.get(r[16]) or []:
-            by.setdefault(str(t), []).append(str(r[16]))
-    return list(by.items())
-
-
 def _wl_csv(groups):
     import csv, io
     buf = io.StringIO(); w = csv.writer(buf)
-    w.writerow(["Symbol", "TradingView", "Scans", "Signals", "LTP", "Change %", "RS"])
+    w.writerow(["Symbol", "TradingView", "Scans", "LTP", "Change %", "RS"])
     by = {}
-    for label, rows, sig in groups:
+    for label, rows in groups:
         for r in rows:
-            e = by.setdefault(r[16], [r, [], []]); e[1].append(label)
-            if sig: e[2] += [str(t) for t in (sig.get(r[16]) or []) if str(t) not in e[2]]
-    for sym, (r, labels, sigs) in sorted(by.items(), key=lambda x: -(x[1][0][2] or 0)):
-        w.writerow([sym, r[15], " · ".join(labels), " · ".join(sigs), r[0], r[1], r[2]])
+            by.setdefault(r[16], [r, []])[1].append(label)
+    for sym, (r, labels) in sorted(by.items(), key=lambda x: -(x[1][0][2] or 0)):
+        w.writerow([sym, r[15], " · ".join(labels), r[0], r[1], r[2]])
     return buf.getvalue().encode("utf-8")
 
 
@@ -8650,7 +8648,7 @@ async def run_preset_alerts(dry_run=False, force=False) -> None:
                 log.info(f"{tag} expired on {a['exp']} — skipped"); continue
             if a.get("last_day") and today_day <= str(a["last_day"])[:10] and not force:
                 log.info(f"{tag} already sent for {a['last_day']} — skipped"); continue
-            groups, failed = [], 0   # [(scan name, [state rows], {sym: [fired signals]} or None)]
+            groups, failed = [], 0   # [(scan name, [state rows])]
             for i, it in enumerate(items):
                 kind, k = wl_item_key.get((a["id"], i), (None, None))
                 res = (twts.get(k) if kind == "twts" else today.get(k)) or {}
@@ -8658,19 +8656,9 @@ async def run_preset_alerts(dry_run=False, force=False) -> None:
                 if not res.get("ok"):
                     failed += 1; log.warning(f"{tag} {label}: {res.get('err') or 'not evaluated'}"); continue
                 got = set(res["set"]) if kind == "twts" else {x[0] for x in res["rows"]}
-                # Script Scan saved with "Any of them" (or no signal): say which alertcondition() fired per stock, and
-                # keep only the signals ticked on the alert card (it["sig"]; none saved = all)
-                d = _wl_twts_def(it) if kind == "twts" else None
-                sig = res.get("fired") if d is not None and str(d.get("alert") or "*") == "*" and isinstance(res.get("fired"), dict) else None
-                want = [str(t) for t in (it.get("sig") or [])] if sig is not None else []
-                if want:
-                    sig = {x: [t for t in tl if str(t) in want] for x, tl in sig.items()}
-                    sig = {x: tl for x, tl in sig.items() if tl}
-                    got = {x for x in got if x in sig}
                 rows = sorted((wl_today[sym] for sym in syms if sym in got and sym in wl_today), key=lambda r: -(r[2] or 0))
-                if sig: sig = {wl_today[x][16]: t for x, t in sig.items() if x in wl_today}   # keyed like the rows (their label)
-                groups.append((label, rows, sig))
-            n_match = len({r[16] for _, rows, _s in groups for r in rows})
+                groups.append((label, rows))
+            n_match = len({r[16] for _, rows in groups for r in rows})
             log.info(f"{tag} {len(syms)} stocks, {len(items)} scan(s){f' ({failed} failed)' if failed else ''}, {n_match} match today")
             if not n_match: continue
             msg = _wl_message(a, today_day, groups, n_match, len(syms))
@@ -8695,13 +8683,11 @@ async def run_preset_alerts(dry_run=False, force=False) -> None:
 
 # ══════════════════════════════════════════════════════════════
 # CONCALL — earnings call transcripts → "Latest call" summaries (weekly, by hand in between)
-#   python pipeline.py concall_fetch FROM [TO] backfill a date range (YYYY-MM-DD), asked 7 days at a time;
-#                                              link-only filings are followed to the company site for the PDF.
 #   python pipeline.py concall_fetch [days]    Finedge investor-call-transcripts for the last `days` (max 7,
 #                                              default 7) → downloads each transcript PDF from NSE and writes
 #                                              concall_inbox_<to_date>.zip (PDFs + manifest.json). Calls already
 #                                              summarised (R2 concall/index.json, same call date) are skipped.
-#   python pipeline.py concall_upload <zip>    the summaries zip (concall/<SYM>_<quarter>.json + index.json) → R2;
+#   python pipeline.py concall_upload <zip>    the summaries zip (concall/<SYM>.json + index.json) → R2;
 #                                              index.json is merged with the one on R2.
 # The summaries themselves are written outside the pipeline from the inbox PDFs (one JSON per company,
 # fixed schema: sym, qtr, date, tone, headline, sections{…}, guidance[…], dodged[…], pushback[…]).
@@ -8746,174 +8732,43 @@ def _concall_pick(items):
     return sorted(best.values(), key=lambda r: r["sym"])
 
 
-CONCALL_SITE_HEADERS = {"User-Agent": NSE_PDF_HEADERS["User-Agent"], "Accept": "text/html,application/pdf,*/*"}
-CONCALL_EXCHANGE_RE = re.compile(r"nseindia|bseindia|bsesmart|neaps|listing", re.I)
-
-
-def _concall_pdf_text(raw):
-    """Plain text of a PDF (pypdf, else the pdftotext binary); '' if neither is available."""
-    try:
-        import io
-        from pypdf import PdfReader
-        logging.getLogger("pypdf").setLevel(logging.ERROR)   # font/encoding warnings are noise here
-        return " ".join((p.extract_text() or "") for p in PdfReader(io.BytesIO(raw)).pages[:40])
-    except Exception:
-        pass
-    try:
-        import subprocess, tempfile
-        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
-            tf.write(raw); tmp = tf.name
-        out = subprocess.run(["pdftotext", "-l", "40", tmp, "-"], capture_output=True, text=True, timeout=60).stdout
-        os.unlink(tmp)
-        return out
-    except Exception:
-        return ""
-
-
-def _concall_kind(text):
-    """'ok' (a real transcript), 'link' (only points to a website), 'scanned' (image PDF, no text)."""
-    words = len(text.split())
-    if words >= 500: return "ok"
-    return "link" if re.search(r"https?://|www\.|website", text, re.I) else "scanned"
-
-
-def _concall_links(text):
-    """Company-website links in a link-only filing, direct .pdf links first."""
-    t = re.sub(r"\s+", " ", text)
-    t = re.sub(r"(https?://\S+?)\s+(\S*\.pdf)\b", r"\1\2", t, flags=re.I)     # .pdf link broken over two lines
-    t = re.sub(r"((?:https?://|www\.)[\w.\-]+)\s+(\.(?:com|in|co\.in|net|org|bank\.in)\b)", r"\1\2", t, flags=re.I)
-    urls = []
-    for u in re.findall(r"(?:https?://|www\.)\S+", t, re.I):
-        u = u.rstrip(".,;:)]'\"")
-        if not u.lower().startswith("http"): u = "https://" + u
-        if CONCALL_EXCHANGE_RE.search(u) or u in urls: continue
-        urls.append(u)
-    bare = lambda u: re.sub(r"^https?://[^/]+/?", "", u) == ""
-    return sorted(urls, key=lambda u: (not u.lower().endswith(".pdf"), bare(u)))
-
-
-def _concall_score(href, label, call_date):
-    """How likely a link on an investor page is this quarter's transcript (higher = better, <=0 = no)."""
-    s = (href + " " + label).lower()
-    if "transcript" not in s and "concall" not in s and "con-call" not in s and "earnings call" not in s: return 0
-    if re.search(r"audio|recording|presentation|ppt|intimation|schedule", s) and "transcript" not in s: return 0
-    score = 5 if "transcript" in s else 2
-    try: d = date.fromisoformat(call_date)
-    except ValueError: d = None
-    if d:
-        fy = d.year + 1 if d.month >= 4 else d.year
-        q = (d.month - 4) // 3 + 1 if d.month >= 4 else 4
-        q_res = q - 1 or 4                                     # calls discuss the quarter just ended
-        for tok, pts in ((str(d.year), 2), (d.strftime("%b").lower(), 2), (d.strftime("%B").lower(), 1),
-                         (f"fy{str(fy)[2:]}", 2), (f"fy{fy}", 2), (f"q{q_res}", 3)):
-            if tok in s: score += pts
-    return score
-
-
-async def _concall_follow(client, sym, call_date, urls):
-    """Download the real transcript behind a link-only filing: a direct .pdf link, else the best
-    transcript-looking .pdf link on the linked investor page. Returns (bytes, url) or (None, None)."""
-    from urllib.parse import urljoin
-    for u in urls[:4]:
-        try:
-            r = await client.get(u, headers=CONCALL_SITE_HEADERS, timeout=60)
-        except httpx.RequestError as e:
-            log.warning(f"  {sym}: link {u} — {e}"); continue
-        if r.status_code != 200: log.warning(f"  {sym}: link {u} — HTTP {r.status_code}"); continue
-        if r.content[:4] == b"%PDF":
-            if _concall_kind(_concall_pdf_text(r.content)) == "ok": return r.content, str(r.url)
-            continue
-        cands = []
-        for href, label in re.findall(r"""<a[^>]+href=["']([^"'#]+)["'][^>]*>(.*?)</a>""", r.text, re.I | re.S):
-            label = re.sub(r"<[^>]+>|\s+", " ", label).strip()
-            full = urljoin(str(r.url), href.strip())
-            if ".pdf" not in full.lower(): continue
-            sc = _concall_score(full, label, call_date)
-            if sc > 0: cands.append((sc, full))
-        for sc, full in sorted(set(cands), reverse=True)[:3]:
-            try:
-                p = await client.get(full, headers=CONCALL_SITE_HEADERS, timeout=60)
-            except httpx.RequestError:
-                continue
-            if p.status_code == 200 and p.content[:4] == b"%PDF" and _concall_kind(_concall_pdf_text(p.content)) == "ok":
-                return p.content, full
-            await asyncio.sleep(0.5)
-    return None, None
-
-
-async def run_concall_fetch(days=7, from_date=None, to_date=None) -> None:
-    """concall_fetch [days]            last `days` (max 7)
-       concall_fetch FROM [TO]         backfill FROM..TO (YYYY-MM-DD, TO defaults to today), asked in 7-day windows."""
+async def run_concall_fetch(days=7) -> None:
     import zipfile
-    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    if from_date:
-        fr_d = date.fromisoformat(from_date)
-        to_d = date.fromisoformat(to_date) if to_date else today
-    else:
-        to_d = today
-        fr_d = to_d - timedelta(days=max(1, min(7, int(days))))
-    if fr_d > to_d: fr_d, to_d = to_d, fr_d
+    days = max(1, min(7, int(days)))
+    to_d = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    fr_d = to_d - timedelta(days=days)
     async with httpx.AsyncClient(follow_redirects=True) as client:
         sem = asyncio.Semaphore(1)
-        items, w = [], fr_d
-        while w <= to_d:                                      # Finedge serves at most 7 days per request
-            w_end = min(w + timedelta(days=6), to_d)
-            got_w = await _finedge_get(client, sem, "investor-call-transcripts", {"from_date": w.isoformat(), "to_date": w_end.isoformat()})
-            if isinstance(got_w, list): items += got_w
-            else: log.warning(f"Concall: Finedge answered {type(got_w).__name__} for {w} → {w_end}")
-            w = w_end + timedelta(days=1)
-        if not items:
-            log.warning("Concall: no filings — nothing fetched"); return
+        items = await _finedge_get(client, sem, "investor-call-transcripts", {"from_date": fr_d.isoformat(), "to_date": to_d.isoformat()})
+        if not isinstance(items, list):
+            log.warning(f"Concall: Finedge answered {type(items).__name__} — nothing fetched"); return
         rows = _concall_pick(items)
         log.info(f"Concall: {len(items)} filing(s) {fr_d} → {to_d}, {len(rows)} transcript(s)")
         done = {}
         try: done = (await r2_download(client, "concall/index.json") or {}).get("stocks") or {}
         except Exception as e: log.warning(f"Concall: concall/index.json not read ({e}) — nothing skipped")
-        # skip calls already summarised. The index keeps the date the call was held, while the filing date is
-        # often all we get here (usually 1-10 days later), so a summary dated up to 30 days before counts as this call.
-        def _have(r):
-            d0 = str((done.get(r["sym"]) or {}).get("date") or "")
-            if not d0: return False
-            try: return (date.fromisoformat(r["call_date"]) - date.fromisoformat(d0)).days <= 30
-            except ValueError: return d0 >= r["call_date"]
-        todo = [r for r in rows if not _have(r)]
+        todo = [r for r in rows if (done.get(r["sym"]) or {}).get("date") != r["call_date"]]
         log.info(f"Concall: {len(rows) - len(todo)} already summarised, {len(todo)} to fetch")
-        out = Path(f"concall_inbox_{fr_d.isoformat()}_{to_d.isoformat()}.zip" if from_date else f"concall_inbox_{to_d.isoformat()}.zip")
-        got, failed, link_only, scanned = [], [], [], []
+        out = Path(f"concall_inbox_{to_d.isoformat()}.zip")
+        got, failed = [], []
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
             for r in todo:
-                raw = None
+                ok = False
                 for attempt in range(3):
                     try:
                         resp = await client.get(r["pdf"], headers=NSE_PDF_HEADERS, timeout=60)
                         if resp.status_code == 200 and resp.content[:4] == b"%PDF":
-                            raw = resp.content; break
+                            name = f"{r['sym']}_{r['call_date'] or to_d.isoformat()}.pdf"
+                            zf.writestr(name, resp.content); r["file"] = name; got.append(r); ok = True; break
                         log.warning(f"  {r['sym']}: HTTP {resp.status_code}{' (not a PDF)' if resp.status_code == 200 else ''}, retry {attempt + 1}")
                     except httpx.RequestError as e:
                         log.warning(f"  {r['sym']}: {e}, retry {attempt + 1}")
                     await asyncio.sleep(2 ** attempt)
+                if not ok: failed.append(r)
                 await asyncio.sleep(0.4)   # gentle on nsearchives
-                if raw is None: failed.append(r); continue
-                name = f"{r['sym']}_{r['call_date'] or to_d.isoformat()}.pdf"
-                text = _concall_pdf_text(raw)
-                kind = _concall_kind(text) if text else "ok"   # no PDF reader installed: keep as is
-                if kind == "link":
-                    r["links"] = _concall_links(text)
-                    body, via = await _concall_follow(client, r["sym"], r["call_date"], r["links"])
-                    if body:
-                        r["via"] = via; zf.writestr(name, body); r["file"] = name; got.append(r)
-                        log.info(f"  {r['sym']}: transcript fetched from company site")
-                    else:
-                        link_only.append(r); log.info(f"  {r['sym']}: link only, transcript not found on site")
-                    continue
-                if kind == "scanned": r["scanned"] = True; scanned.append(r)
-                zf.writestr(name, raw); r["file"] = name; got.append(r)
             zf.writestr("manifest.json", json.dumps({"from": fr_d.isoformat(), "to": to_d.isoformat(), "transcripts": got,
-                                                     "link_only": link_only, "failed": failed}, indent=1, ensure_ascii=False))
-        log.info(f"Concall: {len(got)} PDF(s) in {out}"
-                 + (f" ({len(scanned)} scanned)" if scanned else "")
-                 + (f", {len(link_only)} link-only not found: {', '.join(x['sym'] for x in link_only)}" if link_only else "")
-                 + (f", {len(failed)} failed: {', '.join(x['sym'] for x in failed)}" if failed else ""))
+                                                     "failed": failed}, indent=1, ensure_ascii=False))
+        log.info(f"Concall: {len(got)} PDF(s) in {out}" + (f", {len(failed)} failed: {', '.join(x['sym'] for x in failed)}" if failed else ""))
 
 
 async def run_concall_upload(zip_path) -> None:
@@ -8941,15 +8796,10 @@ async def run_concall_upload(zip_path) -> None:
         stocks = idx.get("stocks") or {}
         for sym, d in sorted(summaries.items()):
             old = stocks.get(sym) or {}
-            # one file per company and quarter, kept forever (concall/SYM_Q2-FY27.json); index.json names the latest
-            qk = re.sub(r"[^A-Za-z0-9\-]", "", str(d.get("qtr") or d["date"]).replace(" ", "-")) or str(d["date"])
-            await r2_upload(client, f"concall/{sym}_{qk}.json", json.dumps(d, ensure_ascii=False))
-            hist = list(old.get("hist") or [])
-            if qk not in hist: hist.append(qk)
             if old.get("date") and str(old["date"]) > str(d["date"]):
-                log.info(f"  {sym}: R2 has a newer call ({old['date']} > {d['date']}) — older quarter saved, latest kept")
-                stocks[sym] = dict(old, hist=hist); continue
-            stocks[sym] = {"date": d["date"], "qtr": d.get("qtr"), "tone": d.get("tone"), "hist": hist, "file": f"{sym}_{qk}.json"}
+                log.info(f"  {sym}: R2 has a newer call ({old['date']} > {d['date']}) — skipped"); continue
+            await r2_upload(client, f"concall/{sym}.json", json.dumps(d, ensure_ascii=False))
+            stocks[sym] = {"date": d["date"], "qtr": d.get("qtr"), "tone": d.get("tone")}
         idx = {"updated": datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat(), "stocks": stocks}
         await r2_upload(client, "concall/index.json", json.dumps(idx, ensure_ascii=False))
         log.info(f"Concall upload: {len(summaries)} summary file(s), index has {len(stocks)} companies")
@@ -9016,13 +8866,7 @@ if __name__ == "__main__":
         case "ath_backfill":  asyncio.run(run_ath_backfill())
         case "ath_reset":     asyncio.run(run_ath_reset())
         case "finedge_hist_test": asyncio.run(run_finedge_hist_test([x for a in sys.argv[2:] for x in re.split(r"[,\s]+", a) if x] or ["VEDL", "ITC"]))
-        case "concall_fetch":
-            # "7" | "2026-10-01" | "2026-10-01 2026-11-25" | "2026-10-01,2026-11-25" (one arg from GitHub Actions or two)
-            ca = re.split(r"[\s,]+", " ".join(sys.argv[2:]).strip()) if len(sys.argv) > 2 else [""]
-            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", ca[0]):
-                asyncio.run(run_concall_fetch(from_date=ca[0], to_date=ca[1] if len(ca) > 1 and re.fullmatch(r"\d{4}-\d{2}-\d{2}", ca[1]) else None))
-            else:
-                asyncio.run(run_concall_fetch(int(ca[0]) if ca[0].isdigit() else 7))
+        case "concall_fetch": asyncio.run(run_concall_fetch(int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 7))
         case "concall_upload": asyncio.run(run_concall_upload(sys.argv[2] if len(sys.argv) > 2 else ""))
         case _:
             print(__doc__)
