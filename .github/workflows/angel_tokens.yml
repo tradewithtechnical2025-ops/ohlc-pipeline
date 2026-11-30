@@ -1,0 +1,33 @@
+name: Angel One Tokens
+# Builds angel_tokens.json on R2 (our symbols -> Angel One SmartAPI tokens) for the Live Scanner's Angel One feed.
+# Runs every weekday before the market opens, after Angel One refreshes its scrip master; can also be run by hand.
+on:
+  schedule:
+    - cron: "47 2 * * 1-5"   # 08:17 IST, Monday to Friday
+  workflow_dispatch:
+concurrency:
+  group: twt-angel-tokens
+  cancel-in-progress: false
+env:
+  PYTHON_VERSION: "3.11"
+  WORKER_URL:   ${{ secrets.WORKER_URL }}
+  WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
+jobs:
+  angel-tokens:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Install Dependencies
+        run: pip install httpx
+      - name: Angel One tokens
+        uses: nick-fields/retry@v3
+        with:
+          timeout_minutes: 5
+          max_attempts: 3
+          retry_wait_seconds: 30
+          command: python pipeline_angel_tokens.py
