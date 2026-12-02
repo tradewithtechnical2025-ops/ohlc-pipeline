@@ -387,7 +387,7 @@ INDUSTRY_MAP = {
     "Investment Company": "Investment Cos",
     "Holding Company": "Holding Cos",
     "Housing Finance Company": "Housing Finance",
-    "Financial Institution": "Other Financials",
+    "Financial Institution": "Fin Institutions",
     "Microfinance Institutions": "Microfinance",
     "Life Insurance": "Life Insurance",
     "General Insurance": "General Insurance",
@@ -678,6 +678,7 @@ _CMI = ("Financial Services", "Capital Mkt Infra")
 _AMC = ("Financial Services", "Asset Management")
 _WLT = ("Financial Services", "Wealth Mgmt")
 _BRK = ("Financial Services", "Stockbroking")
+_FTC = ("Financial Services", "Fintech")
 
 SYMBOL_OVERRIDES: dict[str, tuple[str, str]] = {
     # exchanges, depositories, RTAs, ratings
@@ -691,7 +692,15 @@ SYMBOL_OVERRIDES: dict[str, tuple[str, str]] = {
     # wealth managers
     "360ONE": _WLT, "NUVAMA": _WLT, "ANANDRATHI": _WLT,
     # brokers
-    "ANGELONE": _BRK, "GROWW": _BRK, "5PAISA": _BRK,
+    "ANGELONE": _BRK, "GROWW": _BRK, "5PAISA": _BRK, "CHOICEIN": _BRK,
+    # Finedge: Holding Company / Stockbroking, but run as wealth & advisory
+    "JMFINANCIL": _WLT, "EDELWEISS": _WLT, "MOTILALOFS": _WLT,
+    # ratings (Finedge: Other Financial Services)
+    "CRISIL": _CMI,
+    # Finedge: Investment Company, but the business is lending
+    "ABCAPITAL": ("Financial Services", "NBFC"),
+    # Finedge: IT Enabled Services / Other Financial Services, business is payments
+    "NPST": _FTC, "ZAGGLE": _FTC, "VEEFIN": _FTC, "GYFTR": _FTC, "RNFI": _FTC,
 }
 
 # =========================================================
@@ -713,7 +722,7 @@ FIN_SECTOR_SPLIT = {
     "NBFC":               "NBFC",
     "Housing Finance":    "NBFC",
     "Microfinance":       "NBFC",
-    "Other Financials":   "NBFC",
+    "Fin Institutions":   "NBFC",
     "Life Insurance":     "Insurance",
     "General Insurance":  "Insurance",
     "Insurance Broking":  "Insurance",
@@ -731,6 +740,10 @@ def split_fin_sector(sector_group, display_industry):
 # Priority: description > sub_industry map
 # NOTE: Does NOT apply to sub_industries in DESCRIPTION_OVERRIDE_EXEMPT
 # =========================================================
+
+# sub_industries vague enough that the financial description rules may
+# decide the industry (see get_description_overrides)
+FIN_DESC_OPEN = {"", "Other Financial Services"}
 
 # Format: ([keywords], sector_group, display_industry)
 DESCRIPTION_SECTOR_MAP = [
@@ -971,7 +984,22 @@ def get_description_overrides(description: str, profile: dict = None):
     sector_group = None
     display_industry = None
 
+    # Financial keyword rules ("mutual fund", "life insurance", "home loan",
+    # "wealth management", ...) appear in descriptions of many companies that
+    # are not in that business: a cement group with an AMC arm (GRASIM), a
+    # battery maker that once owned a life insurer (EXIDEIND), NBFCs with a
+    # housing book, holding companies. So they may only decide when Finedge
+    # gave no sub_industry or a vague one (FIN_DESC_OPEN). A financial
+    # sub_industry also keeps out the non-financial rules (solar, water, ...).
+    sub_ind = ((profile or {}).get("sub_industry") or "").strip()
+    fin_sub = SECTOR_GROUP_MAP.get(sub_ind) == "Financial Services"
+
     for keywords, sg, di in DESCRIPTION_SECTOR_MAP:
+        fin_rule = sg == "Financial Services"
+        if fin_rule and sub_ind not in FIN_DESC_OPEN:
+            continue
+        if not fin_rule and fin_sub:
+            continue
         if any(kw in desc for kw in keywords):
             sector_group = sg
             display_industry = di
