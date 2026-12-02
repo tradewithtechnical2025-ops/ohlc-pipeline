@@ -9,6 +9,7 @@ on:
         type: choice
         options:
           - sync
+          - reclassify
           - backfill_summary
           - bse
           - full
