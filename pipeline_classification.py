@@ -650,7 +650,80 @@ DESCRIPTION_OVERRIDE_EXEMPT = {
     "Trading - Minerals",
     "Aluminium, Copper & Zinc Products",
     "Aluminium Copper & Zinc Products",
+    # Capital-markets infrastructure: descriptions of exchanges, depositories
+    # and rating agencies mention "mutual fund" (BSE StAR MF) or "depository
+    # participant" (CDSL/NSDL), which used to pull them into Asset Management /
+    # Stockbroking. The sub_industry is the reliable signal here.
+    "Exchange and Data Platform",
+    "Depositories, Clearing Houses and Other Intermediaries",
+    "Depositories Clearing Houses and Other Intermediaries",
+    "Ratings",
 }
+
+# =========================================================
+# SYMBOL OVERRIDES — (sector_group, display_industry)
+# Highest priority: beats both the description keywords and the
+# sub_industry map. Only for well-known names whose business is clear but
+# whose Finedge data/description sends them to the wrong bucket:
+#   • RTAs (CAMS, KFINTECH): description is full of "mutual fund"
+#     → was landing in Asset Management.
+#   • IEX: sub_industry "Power Trading" → was landing in Power / Power
+#     Generation, though it is a power *exchange* (Nifty Capital Markets member).
+#   • AMCs: descriptions mention PMS / advisory, and the Wealth Mgmt
+#     keyword rule runs before the Asset Management one.
+# Keep this list short; fix the maps first when a whole group is wrong.
+# =========================================================
+
+_CMI = ("Financial Services", "Capital Mkt Infra")
+_AMC = ("Financial Services", "Asset Management")
+_WLT = ("Financial Services", "Wealth Mgmt")
+_BRK = ("Financial Services", "Stockbroking")
+
+SYMBOL_OVERRIDES: dict[str, tuple[str, str]] = {
+    # exchanges, depositories, RTAs, ratings
+    "BSE": _CMI, "MCX": _CMI, "IEX": _CMI,
+    "CDSL": _CMI, "NSDL": _CMI,
+    "CAMS": _CMI, "KFINTECH": _CMI,
+    "ICRA": _CMI, "CARERATING": _CMI,
+    # asset management companies
+    "HDFCAMC": _AMC, "NAM-INDIA": _AMC, "ICICIAMC": _AMC,
+    "ABSLAMC": _AMC, "UTIAMC": _AMC, "CRAMC": _AMC,
+    # wealth managers
+    "360ONE": _WLT, "NUVAMA": _WLT, "ANANDRATHI": _WLT,
+    # brokers
+    "ANGELONE": _BRK, "GROWW": _BRK, "5PAISA": _BRK,
+}
+
+# =========================================================
+# FINANCIAL SERVICES SPLIT — display_industry → sector_group
+# "Financial Services" held 14 industries (NBFCs, insurers, exchanges,
+# AMCs, ...) whose prices move for different reasons, so one sector RS /
+# breadth number hid all of them. Applied as the last step of every
+# classification, so the maps, description rules and SYMBOL_OVERRIDES above
+# keep saying "Financial Services" and only this table decides the split.
+# Industries not listed (Fintech, Holding Cos, Investment Cos) stay in
+# "Financial Services". Banks were already their own sector.
+# =========================================================
+
+FIN_SECTOR_SPLIT = {
+    "Capital Mkt Infra":  "Capital Markets",
+    "Asset Management":   "Capital Markets",
+    "Wealth Mgmt":        "Capital Markets",
+    "Stockbroking":       "Capital Markets",
+    "NBFC":               "NBFC",
+    "Housing Finance":    "NBFC",
+    "Microfinance":       "NBFC",
+    "Other Financials":   "NBFC",
+    "Life Insurance":     "Insurance",
+    "General Insurance":  "Insurance",
+    "Insurance Broking":  "Insurance",
+}
+
+
+def split_fin_sector(sector_group, display_industry):
+    if sector_group == "Financial Services":
+        return FIN_SECTOR_SPLIT.get(display_industry, sector_group)
+    return sector_group
 
 # =========================================================
 # DESCRIPTION-BASED OVERRIDES
@@ -676,9 +749,19 @@ DESCRIPTION_SECTOR_MAP = [
       "asset management company", "fund management"],
      "Financial Services", "Asset Management"),
 
-    (["life insurance", "general insurance", "health insurance",
-      "reinsurance", "insurance broker", "insurance distributor"],
+    # Insurance: broker first (a broker's description names both life and
+    # general cover), then life, then general. Was one rule that set every
+    # insurer — general insurers included — to "Life Insurance".
+    (["insurance broker", "insurance distributor", "insurance marketplace",
+      "insurance aggregator"],
+     "Financial Services", "Insurance Broking"),
+
+    (["life insurance"],
      "Financial Services", "Life Insurance"),
+
+    (["general insurance", "health insurance", "reinsurance",
+      "non-life insurance", "motor insurance"],
+     "Financial Services", "General Insurance"),
 
     (["stockbroking", "stock broking", "equity broking",
       "commodity broking", "depository participant"],
@@ -826,7 +909,7 @@ _THEME_SYMBOLS = {
     "Telecom & 5G": ['BHARTIARTL','HFCL','TEJASNET','ITI','STLTECH','TATACOMM','INDUSTOWER','IDEA','ROUTE','TANLA','ONMOBILE','VINDHYATEL','GTPL','TTML','MTNL'],
     "EV": ['TMPV','OLECTRA','EXIDEIND','ARE&M','SONACOMS','MOTHERSON','GREAVESCOT','JBMA','WARDINMOBI','LUMAXIND','CRAFTSMAN','TVSMOTOR','BAJAJ-AUTO'],
     "Electronics Manufacturing": ['DIXON','KAYNES','SYRMA','PGEL','MOSCHIP','ASMTECH','DCXINDIA','CYIENTDLM','AMBER','AVALON','CENTUM','VSSL','SANSERA','CGPOWER','APARINDS'],
-    "Capital Markets": ['BSE','MCX','CDSL','NSDL','CAMS','KFINTECH','ANGELONE','MOTILALOFS','360ONE','NUVAMA','ISEC','GROWW','5PAISA','GEOJITFSL','EMKAY','ANANDRATHI'],
+    "Capital Markets": ['BSE','MCX','CDSL','NSDL','CAMS','KFINTECH','ANGELONE','MOTILALOFS','360ONE','NUVAMA','GROWW','5PAISA','GEOJITFSL','EMKAY','ANANDRATHI','IEX','ICRA','CARERATING'],
     "Water Treatment": ['IONEXCHANG','THERMAX','JASH','WPIL','EMSLIMITED','WABAG','TRIVENI'],
     "Specialty Chemicals": ['DEEPAKNTR','SRF','NAVINFLUOR','PIIND','AETHER','FINEORG','VINATIORGA','CLEAN','AARTIIND','GALAXYSURF','SUDARSCHEM','ROSSARI','ALKYLAMINE','TATACHEM','NOCIL','ATUL','PIDILITIND','FLUOROCHEM'],
     "Cables & Wires": ['POLYCAB','KEI','FINCABLES','RRKABEL','APARINDS','HAVELLS','UNIVCABLES','VINDHYATEL','STLTECH','HFCL'],
@@ -919,6 +1002,9 @@ def classify(symbol: str, profile: dict) -> tuple[str, str, list[str]]:
     Priority: description keywords > sub_industry map
     Exception: sub_industries in DESCRIPTION_OVERRIDE_EXEMPT always use
                the sub_industry map for sector_group and display_industry.
+    Final say: SYMBOL_OVERRIDES (sector_group, display_industry) by symbol,
+    then split_fin_sector() turns "Financial Services" into Capital Markets /
+    NBFC / Insurance by display_industry.
     Themes: description keywords + manual symbol list (merged, deduplicated)
     """
     description = profile.get("description", "")
@@ -928,6 +1014,13 @@ def classify(symbol: str, profile: dict) -> tuple[str, str, list[str]]:
 
     sector_group     = desc_sg or get_sector_group(profile)
     display_industry = desc_di or get_display_industry(profile)
+
+    # Symbol overrides win over everything above
+    if symbol in SYMBOL_OVERRIDES:
+        sector_group, display_industry = SYMBOL_OVERRIDES[symbol]
+
+    # Financial Services → Capital Markets / NBFC / Insurance / (rest)
+    sector_group = split_fin_sector(sector_group, display_industry)
 
     # Themes: manual list only (description themes removed per original design)
     all_themes = SYMBOL_THEMES.get(symbol, [])
@@ -1152,6 +1245,7 @@ def process_stock(stock, profile, live_mcap, fundamentals: dict, ipo_industry_ma
 
             if mapped:
                 sector_group, display_industry = mapped
+                sector_group = split_fin_sector(sector_group, display_industry)
                 print(f"⚠ {symbol} | no Finedge classification yet — using IPO tracker industry "
                       f"'{ipo_industry}' → {sector_group} / {display_industry}")
             else:
