@@ -8,6 +8,13 @@ see notes near _build_summary_entry below.)
 FIX (Aug 2026): insurance P&L fields were resolving to None — see the note
 above CORE_PL_ALIASES for details.
 
+ADDED (Dec 2026): sector_group / display_industry in fundamentals_summary.json
+and fundamentals_rich.json are refreshed from classification.json on every
+daily run (and by the new `reclassify` mode), not only when a symbol's
+financials are re-fetched. Before, a classification change (e.g. Financial
+Services split into Capital Markets / NBFC / Insurance) stayed stale in the
+summary until that stock's next result. See _refresh_classification().
+
 ADDED (Nov 2026): result_dates.json — every stock's result dates (and Finedge's
 result time) for the last 12 quarters, for the chart's QE markers. See
 _result_dates() and r2_upload_summary().
@@ -268,6 +275,45 @@ async def get_classification_lookup(client):
             "exchange": str(s.get("exchange", "")).strip().upper(),
         }
     return out
+
+
+def _refresh_classification(summary, rich, lookup):
+    """Copy sector_group / display_industry from classification.json into
+    every summary and rich entry that already exists. No FinEdge calls.
+    Returns how many entries changed."""
+    if not lookup:
+        return 0
+    changed = 0
+    for store in (summary, rich):
+        for sym, entry in store.items():
+            c = lookup.get(str(sym).upper())
+            if not c or not isinstance(entry, dict):
+                continue
+            for k in ("sector_group", "display_industry"):
+                v = c.get(k)
+                if v and entry.get(k) != v:
+                    entry[k] = v
+                    changed += 1
+    return changed
+
+
+async def run_reclassify():
+    """MODE reclassify: only refresh sector_group / display_industry in
+    fundamentals_summary.json + fundamentals_rich.json from classification.json."""
+    async with httpx.AsyncClient() as client:
+        lookup = await get_classification_lookup(client)
+        if not lookup:
+            raise RuntimeError("classification.json missing — nothing to refresh")
+        summary = await r2_download_summary(client)
+        rich = await r2_download_rich(client)
+        if not summary:
+            raise RuntimeError("fundamentals_summary.json missing — run backfill_summary first")
+        n = _refresh_classification(summary, rich, lookup)
+        if n:
+            await r2_upload_summary(client, summary)
+            if rich:
+                await r2_upload_rich(client, rich)
+    log.info(f"━━━ Reclassify complete — {n} field(s) updated ━━━")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1461,6 +1507,11 @@ async def run_daily():
         rich = await r2_download_rich(client)
         pending = await r2_download_pending(client)
 
+        # keep sector / industry in step with today's classification.json
+        reclassified = _refresh_classification(summary, rich, classification_lookup)
+        if reclassified:
+            log.info(f"  🏷  {reclassified} sector/industry field(s) refreshed from classification.json")
+
         todays_new = await get_today_result_symbols(client, sem, symbols)
         for sym in todays_new:
             if sym not in pending:
@@ -1487,6 +1538,10 @@ async def run_daily():
             else:
                 log.info("No pending result symbols to check — exiting")
             await r2_upload_pending(client, pending)
+            if reclassified:
+                await r2_upload_summary(client, summary)
+                if rich:
+                    await r2_upload_rich(client, rich)
             return
 
         log.info(f"━━━ Fundamentals Daily {today} — checking {len(check_list)} symbols "
@@ -1524,7 +1579,7 @@ async def run_daily():
                 log.warning(f"  ✗ {sym}: {e}")
 
         await r2_upload_summary(client, summary)
-        if updated:
+        if updated or (reclassified and rich):
             await r2_upload_rich(client, rich)
         await r2_upload_pending(client, pending)
 
@@ -1724,6 +1779,8 @@ if __name__ == "__main__":
         asyncio.run(run_reprocess_existing(sys.argv[2:] or None))
     elif mode == "backfill_summary":
         asyncio.run(run_backfill_summary())
+    elif mode == "reclassify":
+        asyncio.run(run_reclassify())
     elif mode == "sync":
         syms = " ".join(sys.argv[2:]).split()
         if not syms:
