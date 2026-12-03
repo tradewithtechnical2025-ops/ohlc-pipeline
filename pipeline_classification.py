@@ -701,6 +701,22 @@ SYMBOL_OVERRIDES: dict[str, tuple[str, str]] = {
     "ABCAPITAL": ("Financial Services", "NBFC"),
     # Finedge: IT Enabled Services / Other Financial Services, business is payments
     "NPST": _FTC, "ZAGGLE": _FTC, "VEEFIN": _FTC, "GYFTR": _FTC, "RNFI": _FTC,
+    # Finedge: "Gems, Jewellery And Watches" → Jewellery, but these sell or make watches
+    "TIMEX": ("Consumer Durables", "Watches"),
+    "ETHOSLTD": ("Consumer Durables", "Watches"),
+    "KDDL": ("Consumer Durables", "Watches"),
+    # Finedge sends Atul to Power Generation; it is a diversified chemicals maker
+    "ATUL": ("Chemicals", "Specialty Chemicals"),
+    # Finedge "Water Treatment", but these are EPC contractors (T&D, buildings, roads)
+    "KEC": ("Infrastructure", "Civil Construction"),
+    "NCC": ("Infrastructure", "Civil Construction"),
+    # contract research / manufacturing for pharma, not health tech or hospitals
+    "SYNGENE": ("Pharma", "Pharmaceuticals"),
+    "ONESOURCE": ("Pharma", "Pharmaceuticals"),
+    # Finedge "Power Generation": fasteners and powertrain parts for vehicles
+    "SUNDRMFAST": ("Automobiles", "Auto Components"),
+    # real estate was demerged; what remains is auto/precision parts and aerospace
+    "RAYMOND": ("Automobiles", "Auto Components"),
 }
 
 # =========================================================
