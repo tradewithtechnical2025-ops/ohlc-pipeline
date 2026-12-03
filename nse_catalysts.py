@@ -5,7 +5,7 @@ events, drops routine exchange/compliance noise at the backend, and stores them
 per symbol so the frontend can show WHY an event may matter.
 
 Sources, in order:
-  1. www.nseindia.com/api/corporate-announcements  (JSON, has the symbol, supports
+  1. www.nseindia.in/api/corporate-announcements  (JSON, has the symbol, supports
      a date range so missed runs are back-filled; needs the primed NSE session)
   2. Online_announcements.xml RSS                   (latest ~day only, no symbol;
      company name is mapped to a symbol via EQUITY_L.csv)
@@ -56,8 +56,13 @@ import base64
 import xml.etree.ElementTree as ET
 from datetime import date, datetime, time as dtime, timedelta
 
-API_URL   = "https://www.nseindia.com/api/corporate-announcements"
-RSS_URL   = "https://www.nseindia.com/content/RSS/Online_announcements.xml"
+# Dec 2026: NSE moved its site to www.nseindia.in (www.nseindia.com now redirects
+# to the .in home page, so cookies primed on .com never reach the API). The RSS
+# file is no longer on www (404); it is served from nsearchives.
+NSE_BASE  = "https://www.nseindia.in"
+API_URL   = NSE_BASE + "/api/corporate-announcements"
+RSS_URLS  = ["https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml",
+             "https://www.nseindia.com/content/RSS/Online_announcements.xml"]
 EQUITY_L  = "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"
 
 HISTORY_DAYS = 20          # TEST MODE: keep/fetch only the last 20 calendar days
@@ -1853,7 +1858,7 @@ def fetch_api(session, start: date, end: date, is_trading_day, next_trading_day)
               "from_date": start.strftime("%d-%m-%Y"),
               "to_date":   end.strftime("%d-%m-%Y")}
     headers = {"Accept": "application/json, text/plain, */*",
-               "Referer": "https://www.nseindia.com/companies-listing/corporate-filings-announcements"}
+               "Referer": NSE_BASE + "/companies-listing/corporate-filings-announcements"}
     r = session.get(API_URL, params=params, headers=headers, timeout=45)
     r.raise_for_status()
     payload = r.json()
@@ -1930,8 +1935,17 @@ def parse_rss(xml_text: str, name_map: dict, is_trading_day, next_trading_day) -
 
 def fetch_rss(session, is_trading_day, next_trading_day) -> dict:
     name_map = fetch_name_map(session)
-    r = session.get(RSS_URL, headers={"Accept": "application/rss+xml, application/xml, */*"}, timeout=30)
-    r.raise_for_status()
+    r, last_err = None, None
+    for url in RSS_URLS:
+        try:
+            r = session.get(url, headers={"Accept": "application/rss+xml, application/xml, */*"}, timeout=30)
+            r.raise_for_status()
+            break
+        except Exception as e:
+            last_err, r = e, None
+            print(f"  ⚠ RSS {url} failed ({e})")
+    if r is None:
+        raise RuntimeError(f"all RSS sources failed: {last_err}")
     out, unmapped = parse_rss(r.text, name_map, is_trading_day, next_trading_day)
     n = sum(len(v) for v in out.values())
     print(f"  ✓ RSS → {n} catalyst items ({unmapped} catalyst-looking items had no symbol match)")
@@ -1950,7 +1964,13 @@ def fetch_catalysts(session, today: date, lookback_days: int,
         return fetch_api(session, start, today, is_trading_day, next_trading_day), "api"
     except Exception as e:
         print(f"  ⚠ corporate-announcements API failed ({e}) — falling back to RSS")
-    return fetch_rss(session, is_trading_day, next_trading_day), "rss"
+    try:
+        return fetch_rss(session, is_trading_day, next_trading_day), "rss"
+    except Exception as e:
+        # Both sources down (NSE blocks or moves URLs now and then): keep the
+        # stored history and finish the run instead of failing the workflow.
+        print(f"  ⚠ RSS fallback failed too ({e}) — no new items this run, history kept")
+        return {}, "none"
 
 
 
@@ -2256,12 +2276,13 @@ def _build_session():
                        "AppleWebKit/537.36 (KHTML, like Gecko) "
                        "Chrome/124.0.0.0 Safari/537.36"),
         "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://www.nseindia.com/",
+        "Referer": NSE_BASE + "/",
     })
     # NSE's API normally expects cookies from the home page. Failure to prime
     # is non-fatal because fetch_catalysts() can still fall back to RSS.
     try:
-        s.get("https://www.nseindia.com/", timeout=20)
+        s.get(NSE_BASE + "/", timeout=20)
+        s.get(NSE_BASE + "/companies-listing/corporate-filings-announcements", timeout=20)
     except Exception as e:
         print(f"  ⚠ NSE session prime failed ({e}) — API will be tried anyway")
     return s
@@ -2272,9 +2293,9 @@ def _load_nse_holidays(session, year: int) -> set[date]:
     holidays = set()
     try:
         r = session.get(
-            "https://www.nseindia.com/api/holiday-master?type=trading",
+            NSE_BASE + "/api/holiday-master?type=trading",
             headers={"Accept": "application/json, text/plain, */*",
-                     "Referer": "https://www.nseindia.com/resources/exchange-communication-holidays"},
+                     "Referer": NSE_BASE + "/resources/exchange-communication-holidays"},
             timeout=30,
         )
         r.raise_for_status()
