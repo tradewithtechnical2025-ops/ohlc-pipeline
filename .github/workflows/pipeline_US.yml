@@ -15,6 +15,7 @@ on:
           - backfill   # pipeline_us.py --mode backfill (Yahoo, 3y adjusted OHLC, all ~520 symbols)
           - daily      # pipeline_us.py --mode daily (Yahoo, last 10 days merged — heals gaps)
           - meta       # pipeline_us_meta.py (index lists from Wikipedia + Yahoo sector/industry/mcap)
+          - chunks     # us_ohlc_chunks.py only (packs us_ohlc_part_1..8.json for the screener's US mode)
 
 # Don't let a manual backfill and a scheduled daily run write the same R2 files at once
 concurrency:
@@ -54,6 +55,13 @@ jobs:
           WORKER_URL: ${{ secrets.WORKER_URL }}
           WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
         run: python pipeline_us.py --mode ${{ steps.pick.outputs.mode }}
+
+      - name: Pack US charts (us_ohlc_part_1..8.json)
+        if: steps.pick.outputs.mode == 'backfill' || steps.pick.outputs.mode == 'daily' || steps.pick.outputs.mode == 'chunks'
+        env:
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
+        run: python us_ohlc_chunks.py
 
       - name: Run Yahoo meta pipeline (sector/industry/market cap)
         if: steps.pick.outputs.mode == 'meta'
