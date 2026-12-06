@@ -195,17 +195,48 @@ MANUAL_BLACKLIST = {
 #   - NIFIPO is an old composition (only 42 of the official 129 stocks, Dec 2026)
 #   - BSE 500 Healthcare carried BSE 500 Construction's list, and BSE 500 FMCG
 #     carried BSE 500 Financial Services' list
-# CONSTITUENT_OVERRIDES: official list replaces Finedge's. The URL is tried
-#   first, then the copy committed in the repo (update it after each rebalance).
+# OFFICIAL_CSV: every NSE index's stock list is downloaded from niftyindices.com
+#   (the official source) and replaces Finedge's. The file name below is tried
+#   first, then names built from the index name. When nothing downloads, the
+#   copy in index_overrides/<SYMBOL>.csv is used (if present), else Finedge's
+#   list is kept. The run log shows official vs Finedge for each index.
 # PARENT_CHECK: a sector index must have at least PARENT_MIN_SHARE of its stocks
 #   inside its parent sector index, otherwise its list is wrong.
 # Any index that fails falls back to its list from the last good run (R2);
 # with none, its list is emptied (prices/history still work, stock list hidden).
+# Check only (no uploads):  python pipeline_indices.py --check-constituents
 # ─────────────────────────────────────────────
-CONSTITUENT_OVERRIDES = {
-    "NIFIPO": ("https://www.niftyindices.com/IndexConstituent/ind_niftyIPO_list.csv",
-               "index_overrides/NIFIPO.csv"),
+NIFTY_CSV_BASE = "https://www.niftyindices.com/IndexConstituent/"
+OFFICIAL_CSV = {
+    "NIFTY50": "ind_nifty50list.csv",           "NIFNEX50": "ind_niftynext50list.csv",
+    "NIF100": "ind_nifty100list.csv",           "NIF200": "ind_nifty200list.csv",
+    "NIF500": "ind_nifty500list.csv",           "NIFMID50": "ind_niftymidcap50list.csv",
+    "NIFMID100": "ind_niftymidcap100list.csv",  "NIFMID150": "ind_niftymidcap150list.csv",
+    "NIFSMA50": "ind_niftysmallcap50list.csv",  "NIFSMA100": "ind_niftysmallcap100list.csv",
+    "NIFSMA250": "ind_niftysmallcap250list.csv", "NIFMIC250": "ind_niftymicrocap250_list.csv",
+    "NIFTOTMAR": "ind_niftytotalmarket_list.csv", "NIFMID400": "ind_niftymidsmallcap400list.csv",
+    "NIFLAR250": "ind_niftylargemidcap250list.csv", "NIFMIDSEL2": "ind_niftymidcapselect_list.csv",
+    "NIFIPO": "ind_niftyIPO_list.csv",
+    "NIFBAN": "ind_niftybanklist.csv",          "NIFIT": "ind_niftyitlist.csv",
+    "NIFAUT": "ind_niftyautolist.csv",          "NIFPHA": "ind_niftypharmalist.csv",
+    "NIFFMC": "ind_niftyfmcglist.csv",          "NIFMET": "ind_niftymetallist.csv",
+    "NIFREA": "ind_niftyrealtylist.csv",        "NIFMED": "ind_niftymedialist.csv",
+    "NIFPSUBAN": "ind_niftypsubanklist.csv",    "NIFPRIBAN": "ind_nifty_privatebanklist.csv",
+    "NIFFINSER": "ind_niftyfinancelist.csv",    "NIFCONDUR": "ind_niftyconsumerdurableslist.csv",
+    "NIFOILGAS": "ind_niftyoilgaslist.csv",     "NIFHEAIND": "ind_niftyhealthcarelist.csv",
+    "NIFENE": "ind_niftyenergylist.csv",        "NIFCOM": "ind_niftycommoditieslist.csv",
+    "NIFINF": "ind_niftyinfralist.csv",         "NIFSERSEC": "ind_niftyservicelist.csv",
+    "NIFPSE": "ind_niftypselist.csv",           "NIFCPS": "ind_niftycpselist.csv",
+    "NIFMNC": "ind_niftymnclist.csv",           "NIFINDCON": "ind_niftyconsumptionlist.csv",
+    "NIFCAPMAR": "ind_niftycapitalmarkets_list.csv", "NIFCHE": "ind_niftychemicals_list.csv",
+    "NIFINDDEF": "ind_niftyindiadefence_list.csv",   "NIFINDDIG2": "ind_niftyindiadigital_list.csv",
+    "NIFINDMAN": "ind_niftyindiamanufacturing_list.csv",
+    "NIFHOU": "ind_niftyhousing_list.csv",      "NIFCORHOU": "ind_niftycorehousing_list.csv",
+    "NIFMOB": "ind_niftymobility_list.csv",     "NIFINDTOU": "ind_niftyindiatourism_list.csv",
+    "NIFTRALOG": "ind_niftytransportationlogistics_list.csv",
 }
+OFFICIAL_CONCURRENCY = 4
+CHECK_ONLY = "--check-constituents" in sys.argv[1:]
 
 PARENT_CHECK = {
     "SNSXB500HC": "SNSXBSEHC",   "SNSXBSHOSP": "SNSXBSEHC",
@@ -224,8 +255,8 @@ PARENT_MIN_SHARE = 0.6
 CONSTITUENT_REPORT: list = []   # lines printed at the end of the run
 
 
-def _symbols_from_csv(text):
-    """NSE constituent CSV (Symbol column) or a plain one-symbol-per-line file."""
+def _symbols_from_csv(text, need_header=False):
+    """NSE constituent CSV (Symbol column) or, for repo files, one symbol per line."""
     import csv, io
     lines = [l for l in text.splitlines() if l.strip()]
     if not lines:
@@ -234,27 +265,45 @@ def _symbols_from_csv(text):
         rows = csv.DictReader(io.StringIO("\n".join(lines)))
         key = next((k for k in rows.fieldnames or [] if k.strip().lower() == "symbol"), None)
         out = [str(r.get(key) or "").strip().upper() for r in rows] if key else []
+    elif need_header:
+        return []          # an HTML error page, not a constituent file
     else:
         out = [l.split(",")[0].strip().upper() for l in lines]
-    return [s for s in dict.fromkeys(out) if s]
+    return [s for s in dict.fromkeys(out) if s and " " not in s]
 
 
-async def _load_override(client, symbol, url, repo_path):
-    try:
-        r = await client.get(url, timeout=30, follow_redirects=True,
-                             headers={"User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*"})
-        if r.status_code == 200:
-            syms = _symbols_from_csv(r.text)
-            if len(syms) >= 5:
-                return syms, "niftyindices.com"
-        print(f"  ⚠ {symbol}: official list download gave HTTP {r.status_code}")
-    except httpx.HTTPError as e:
-        print(f"  ⚠ {symbol}: official list download failed ({e.__class__.__name__})")
-    p = HERE / repo_path
+def _csv_names(symbol, name):
+    """File names to try: the known one, then ones built from the index name."""
+    out = [OFFICIAL_CSV[symbol]] if symbol in OFFICIAL_CSV else []
+    base = "".join(ch for ch in str(name or "").lower() if ch.isalnum())
+    if base and not base.startswith("nifty"):
+        base = "nifty" + base
+    if base:
+        out += [f"ind_{base}list.csv", f"ind_{base}_list.csv"]
+        if base.endswith("index"):
+            b2 = base[:-5]
+            out += [f"ind_{b2}list.csv", f"ind_{b2}_list.csv"]
+    return list(dict.fromkeys(out))
+
+
+async def _load_official(client, sem, symbol, name):
+    """(stocks, source) for one NSE index, or (None, None)."""
+    async with sem:
+        for fname in _csv_names(symbol, name):
+            try:
+                r = await client.get(NIFTY_CSV_BASE + fname, timeout=30, follow_redirects=True,
+                                     headers={"User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*"})
+            except httpx.HTTPError:
+                continue
+            if r.status_code == 200:
+                syms = _symbols_from_csv(r.text, need_header=True)
+                if len(syms) >= 5:
+                    return syms, fname
+    p = HERE / "index_overrides" / f"{symbol}.csv"
     if p.exists():
         syms = _symbols_from_csv(p.read_text(encoding="utf-8", errors="ignore"))
         if len(syms) >= 5:
-            return syms, repo_path
+            return syms, f"index_overrides/{symbol}.csv"
     return None, None
 
 
@@ -276,20 +325,30 @@ def _parent_ok(symbol, stocks, master):
 
 async def fix_constituents(client, master):
     """Apply official overrides, then reject wrong Finedge lists (see above)."""
-    for symbol, (url, repo_path) in CONSTITUENT_OVERRIDES.items():
-        if symbol not in master:
-            continue
-        syms, src = await _load_override(client, symbol, url, repo_path)
+    nse = [s for s, m in master.items()
+           if str(m.get("exchange") or "").upper() == "NSE" or s.startswith("NIF")]
+    sem = asyncio.Semaphore(OFFICIAL_CONCURRENCY)
+    got = await asyncio.gather(*[_load_official(client, sem, s, master[s].get("name")) for s in nse])
+    replaced, missing = set(), []
+    for symbol, (syms, src) in zip(nse, got):
         if not syms:
-            CONSTITUENT_REPORT.append(f"{symbol}: no official list found — Finedge list kept (may be outdated)")
+            missing.append(symbol)
             continue
         fin = set(master[symbol].get("constituents") or [])
+        common = len(fin & set(syms))
         master[symbol]["constituents"] = syms
         master[symbol]["constituents_source"] = src
-        CONSTITUENT_REPORT.append(f"{symbol}: official list from {src} — {len(syms)} stocks "
-                                  f"(Finedge had {len(fin)}, {len(fin & set(syms))} in common)")
+        replaced.add(symbol)
+        flag = "OK " if fin == set(syms) else ("~  " if common >= 0.9 * len(syms) else "⚠  ")
+        CONSTITUENT_REPORT.append(f"{flag}{symbol:<13} official {len(syms):>4} | Finedge {len(fin):>4} | "
+                                  f"common {common:>4} | +{len(set(syms) - fin)} -{len(fin - set(syms))}  ({src})")
+    CONSTITUENT_REPORT.append(f"NSE official lists: {len(replaced)} of {len(nse)} indices "
+                              f"(OK = same as Finedge, ~ = small change, ⚠ = Finedge outdated)")
+    if missing:
+        CONSTITUENT_REPORT.append("No official list (Finedge kept): " + ", ".join(
+            f"{s} [{master[s].get('name')}]" for s in sorted(missing)))
 
-    bad = {s for s in master if s not in CONSTITUENT_OVERRIDES
+    bad = {s for s in master if s not in replaced
            and not _parent_ok(s, master[s].get("constituents") or [], master)}
     # identical lists on two different indices: report them (a bad copy also
     # fails PARENT_CHECK when the index has a parent)
@@ -1071,6 +1130,9 @@ async def main():
         await fix_constituents(client, master_parsed)
         for line in CONSTITUENT_REPORT:
             print(f"  • {line}")
+        if CHECK_ONLY:
+            print("\n--check-constituents: nothing uploaded")
+            return
         valid_symbols = set(master_parsed.keys())
         await upload_with_manifest(client, r2_upload, "index_master.json", master_parsed,
                                     schema_v=1, extra_meta={"index_count": len(master_parsed)})
