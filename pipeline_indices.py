@@ -191,6 +191,135 @@ MANUAL_BLACKLIST = {
 
 
 # ─────────────────────────────────────────────
+# Constituent checks — Finedge's index master has sent wrong stock lists:
+#   - NIFIPO is an old composition (only 42 of the official 129 stocks, Dec 2026)
+#   - BSE 500 Healthcare carried BSE 500 Construction's list, and BSE 500 FMCG
+#     carried BSE 500 Financial Services' list
+# CONSTITUENT_OVERRIDES: official list replaces Finedge's. The URL is tried
+#   first, then the copy committed in the repo (update it after each rebalance).
+# PARENT_CHECK: a sector index must have at least PARENT_MIN_SHARE of its stocks
+#   inside its parent sector index, otherwise its list is wrong.
+# Any index that fails falls back to its list from the last good run (R2);
+# with none, its list is emptied (prices/history still work, stock list hidden).
+# ─────────────────────────────────────────────
+CONSTITUENT_OVERRIDES = {
+    "NIFIPO": ("https://www.niftyindices.com/IndexConstituent/ind_niftyIPO_list.csv",
+               "index_overrides/NIFIPO.csv"),
+}
+
+PARENT_CHECK = {
+    "SNSXB500HC": "SNSXBSEHC",   "SNSXBSHOSP": "SNSXBSEHC",
+    "SNSX500MCG": "SNSXBSEFMCG",
+    "SNSXB500FS": "SNSXFINSER",  "SNSXINSURE": "SNSXFINSER", "SNSXBSHFIN": "SNSXFINSER",
+    "SNSXCAPMKT": "SNSXFINSER",  "SNSXBANKEX": "SNSXFINSER", "SNSXPSUBNK": "SNSXFINSER",
+    "SNSXBSEPBI": "SNSXFINSER",  "SNSXT10BNK": "SNSXFINSER", "SNSXBSEMSP": "SNSXFINSER",
+    "SNSXB500IT": "SNSXBSEIT",   "SNSXFOCIT": "SNSXBSEIT",   "SNSXBSMSIT": "SNSXBSEIT",
+    "SNSXBSECD": "SNSXCONDIS",   "SNSXAUTO": "SNSXCONDIS",   "SNSXB500CS": "SNSXCONDIS",
+    "SNSX500TCM": "SNSXTELCOM",  "SNSXTE1000": "SNSXTELCOM",
+    "SNSXB500PW": "SNSXUTILS",   "SNSXOILGAS": "SNSXENERGY",
+    "SNSXMETAL": "SNSXCOMDTY",   "SNSXB500CM": "SNSXCOMDTY", "SNSXBS500C": "SNSXCOMDTY",
+}
+PARENT_MIN_SHARE = 0.6
+
+CONSTITUENT_REPORT: list = []   # lines printed at the end of the run
+
+
+def _symbols_from_csv(text):
+    """NSE constituent CSV (Symbol column) or a plain one-symbol-per-line file."""
+    import csv, io
+    lines = [l for l in text.splitlines() if l.strip()]
+    if not lines:
+        return []
+    if "symbol" in lines[0].lower():
+        rows = csv.DictReader(io.StringIO("\n".join(lines)))
+        key = next((k for k in rows.fieldnames or [] if k.strip().lower() == "symbol"), None)
+        out = [str(r.get(key) or "").strip().upper() for r in rows] if key else []
+    else:
+        out = [l.split(",")[0].strip().upper() for l in lines]
+    return [s for s in dict.fromkeys(out) if s]
+
+
+async def _load_override(client, symbol, url, repo_path):
+    try:
+        r = await client.get(url, timeout=30, follow_redirects=True,
+                             headers={"User-Agent": "Mozilla/5.0", "Accept": "text/csv,*/*"})
+        if r.status_code == 200:
+            syms = _symbols_from_csv(r.text)
+            if len(syms) >= 5:
+                return syms, "niftyindices.com"
+        print(f"  ⚠ {symbol}: official list download gave HTTP {r.status_code}")
+    except httpx.HTTPError as e:
+        print(f"  ⚠ {symbol}: official list download failed ({e.__class__.__name__})")
+    p = HERE / repo_path
+    if p.exists():
+        syms = _symbols_from_csv(p.read_text(encoding="utf-8", errors="ignore"))
+        if len(syms) >= 5:
+            return syms, repo_path
+    return None, None
+
+
+async def r2_download(client, filename):
+    try:
+        r = await client.get(f"{WORKER_URL}/{filename}", headers=WORKER_HEADERS, timeout=90)
+        return r.json() if r.status_code == 200 else None
+    except Exception:
+        return None
+
+
+def _parent_ok(symbol, stocks, master):
+    parent = PARENT_CHECK.get(symbol)
+    if not parent or parent not in master or not stocks:
+        return True
+    par = set(master[parent].get("constituents") or [])
+    return len(set(stocks) & par) >= PARENT_MIN_SHARE * len(set(stocks))
+
+
+async def fix_constituents(client, master):
+    """Apply official overrides, then reject wrong Finedge lists (see above)."""
+    for symbol, (url, repo_path) in CONSTITUENT_OVERRIDES.items():
+        if symbol not in master:
+            continue
+        syms, src = await _load_override(client, symbol, url, repo_path)
+        if not syms:
+            CONSTITUENT_REPORT.append(f"{symbol}: no official list found — Finedge list kept (may be outdated)")
+            continue
+        fin = set(master[symbol].get("constituents") or [])
+        master[symbol]["constituents"] = syms
+        master[symbol]["constituents_source"] = src
+        CONSTITUENT_REPORT.append(f"{symbol}: official list from {src} — {len(syms)} stocks "
+                                  f"(Finedge had {len(fin)}, {len(fin & set(syms))} in common)")
+
+    bad = {s for s in master if s not in CONSTITUENT_OVERRIDES
+           and not _parent_ok(s, master[s].get("constituents") or [], master)}
+    # identical lists on two different indices: report them (a bad copy also
+    # fails PARENT_CHECK when the index has a parent)
+    seen = {}
+    for s, m in master.items():
+        key = frozenset(m.get("constituents") or [])
+        if key and key in seen:
+            CONSTITUENT_REPORT.append(f"{s} has the same {len(key)} stocks as {seen[key]} — check it")
+        else:
+            seen.setdefault(key, s)
+    if not bad:
+        return
+
+    prev = await r2_download(client, "index_master.json") or {}
+    if isinstance(prev, dict) and isinstance(prev.get("data"), dict):
+        prev = prev["data"]
+    for s in sorted(bad):
+        parent = PARENT_CHECK[s]
+        old = ((prev.get(s) or {}).get("constituents") or []) if isinstance(prev, dict) else []
+        if old and _parent_ok(s, old, master):
+            master[s]["constituents"] = old
+            master[s]["constituents_source"] = "last good run"
+            CONSTITUENT_REPORT.append(f"{s}: Finedge list not in {parent} — kept last good list ({len(old)} stocks)")
+        else:
+            master[s]["constituents"] = []
+            master[s]["constituents_bad"] = True
+            CONSTITUENT_REPORT.append(f"{s}: Finedge list not in {parent} and no good copy — stock list emptied")
+
+
+# ─────────────────────────────────────────────
 # Index Map — Frontend ke liye (categorized)
 # ─────────────────────────────────────────────
 
@@ -939,6 +1068,9 @@ async def main():
         if isinstance(master_rows, dict):
             master_rows = master_rows.get("data", [])
         master_parsed = parse_index_master(master_rows)
+        await fix_constituents(client, master_parsed)
+        for line in CONSTITUENT_REPORT:
+            print(f"  • {line}")
         valid_symbols = set(master_parsed.keys())
         await upload_with_manifest(client, r2_upload, "index_master.json", master_parsed,
                                     schema_v=1, extra_meta={"index_count": len(master_parsed)})
@@ -1096,6 +1228,10 @@ async def main():
                   f"(Finedge not updating them):")
             for sym, last in sorted(STALE_INDICES.items(), key=lambda x: x[1]):
                 print(f"   {sym:<16} last candle {last}")
+        if CONSTITUENT_REPORT:
+            print("\n🧾 Index constituent checks:")
+            for line in CONSTITUENT_REPORT:
+                print(f"   {line}")
         print(f"\n✅ Success: {success}")
         print(f"❌ Failed : {failed}")
         print(f"📦 Total  : {total}\n")
