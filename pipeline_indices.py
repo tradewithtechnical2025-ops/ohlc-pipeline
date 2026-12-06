@@ -198,8 +198,9 @@ MANUAL_BLACKLIST = {
 # OFFICIAL_CSV: every NSE index's stock list is downloaded from niftyindices.com
 #   (the official source) and replaces Finedge's. The file name below is tried
 #   first, then names built from the index name. When nothing downloads, the
-#   copy in index_overrides/<SYMBOL>.csv is used (if present), else Finedge's
-#   list is kept. The run log shows official vs Finedge for each index.
+#   copy in index_overrides/<SYMBOL>.csv is used (if present — download the CSV
+#   from the index's page on niftyindices.com and save it under that name),
+#   else Finedge's list is kept. The run log shows official vs Finedge for each index.
 # PARENT_CHECK: a sector index must have at least PARENT_MIN_SHARE of its stocks
 #   inside its parent sector index, otherwise its list is wrong.
 # Any index that fails falls back to its list from the last good run (R2);
@@ -233,8 +234,14 @@ OFFICIAL_CSV = {
     "NIFINDMAN": "ind_niftyindiamanufacturing_list.csv",
     "NIFHOU": "ind_niftyhousing_list.csv",      "NIFCORHOU": "ind_niftycorehousing_list.csv",
     "NIFMOB": "ind_niftymobility_list.csv",     "NIFINDTOU": "ind_niftyindiatourism_list.csv",
-    "NIFTRALOG": "ind_niftytransportationlogistics_list.csv",
+    "NIFEVNEWAGEA": "ind_niftyEv_NewAgeAutomotive_list.csv",
+    "NIFINDINFLOG": "ind_niftyIndiaInfrastructure_Logistics_list.csv",
+    "NIFNONCYCCON": ("ind_niftynon-cyclicalconsumer_list.csv", "ind_niftynoncyclicalconsumerindex_list.csv",
+                     "ind_niftynon_cyclicalconsumer_list.csv"),
 }
+# niftyindices' own file for these is years old (old symbols such as TATAMOTORS,
+# AMARAJABAT, MINDAIND) — Finedge's list is newer, so it is kept.
+OFFICIAL_SKIP = {"NIFTRALOG"}
 OFFICIAL_CONCURRENCY = 4
 CHECK_ONLY = "--check-constituents" in sys.argv[1:]
 
@@ -274,7 +281,8 @@ def _symbols_from_csv(text, need_header=False):
 
 def _csv_names(symbol, name):
     """File names to try: the known one, then ones built from the index name."""
-    out = [OFFICIAL_CSV[symbol]] if symbol in OFFICIAL_CSV else []
+    known = OFFICIAL_CSV.get(symbol) or ()
+    out = [known] if isinstance(known, str) else list(known)
     base = "".join(ch for ch in str(name or "").lower() if ch.isalnum())
     if base and not base.startswith("nifty"):
         base = "nifty" + base
@@ -326,7 +334,8 @@ def _parent_ok(symbol, stocks, master):
 async def fix_constituents(client, master):
     """Apply official overrides, then reject wrong Finedge lists (see above)."""
     nse = [s for s, m in master.items()
-           if str(m.get("exchange") or "").upper() == "NSE" or s.startswith("NIF")]
+           if (str(m.get("exchange") or "").upper() == "NSE" or s.startswith("NIF"))
+           and s not in OFFICIAL_SKIP]
     sem = asyncio.Semaphore(OFFICIAL_CONCURRENCY)
     got = await asyncio.gather(*[_load_official(client, sem, s, master[s].get("name")) for s in nse])
     replaced, missing = set(), []
