@@ -1,0 +1,27 @@
+name: Delivery A/D Backtest
+# Tests the delivery accumulation / distribution rule (12 combinations of k and p) on deliv_history.json + OHLC.
+# The result table shows in this run's summary page and log; every number also goes to delivery_backtest.json on R2.
+# Run by hand after deliv_history.json is built.
+on:
+  workflow_dispatch:
+concurrency:
+  group: twt-deliv-backtest
+  cancel-in-progress: true
+env:
+  PYTHON_VERSION: "3.11"
+  WORKER_URL:   ${{ secrets.WORKER_URL }}
+  WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Install Dependencies
+        run: pip install httpx numpy
+      - name: Backtest
+        run: python backtest_deliv_ad.py
