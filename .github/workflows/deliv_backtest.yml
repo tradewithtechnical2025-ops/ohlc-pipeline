@@ -1,5 +1,6 @@
 name: Delivery A/D Backtest
-# Tests the delivery accumulation / distribution rule (12 combinations of k and p) on deliv_history.json + OHLC.
+# Tests the delivery accumulation / distribution idea on deliv_history.json + OHLC: A single days, B build-up per stock,
+# C groups (sectors, industries, market-cap buckets).
 # The result table shows in this run's summary page and log; every number also goes to delivery_backtest.json on R2.
 # Run by hand after deliv_history.json is built.
 on:
@@ -9,6 +10,7 @@ concurrency:
   cancel-in-progress: true
 env:
   PYTHON_VERSION: "3.11"
+  PYTHONUNBUFFERED: "1"
   WORKER_URL:   ${{ secrets.WORKER_URL }}
   WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
 jobs:
