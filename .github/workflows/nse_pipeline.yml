@@ -32,6 +32,14 @@ jobs:
           TELEGRAM_PUBLIC_CHAT_ID: ${{ secrets.TELEGRAM_PUBLIC_CHAT_ID }}
           FORCE_ALERTS: ${{ inputs.force_alerts && '1' || '0' }}
         run: python pipeline_nse.py
+      # Long delivery history (deliv_history.json, 2 years) for the Money Flow panel and the accumulation backtest.
+      # Adds the days it is missing (normally just today). Its failure does not fail the NSE Pipeline.
+      - name: Delivery history
+        continue-on-error: true
+        env:
+          WORKER_URL:   ${{ secrets.WORKER_URL }}
+          WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
+        run: python pipeline_deliv_history.py --max 10
       - name: Telegram fallback on workflow failure
         if: failure()
         env:
