@@ -1,0 +1,35 @@
+name: Delivery History
+# Builds deliv_history.json on R2: NSE delivered quantity per stock per day for the last 2 years
+# (Money Flow panel + accumulation / distribution backtest). nse_deliv_hist.json is not touched.
+# Run this by hand once for the 2-year backfill (about 500 files, several minutes). The daily update runs as a
+# step of the NSE Pipeline workflow, so no schedule here. Re-run it by hand if a backfill run stopped early.
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: "Window in calendar days"
+        default: "730"
+      max:
+        description: "Most missing days to fetch in this run"
+        default: "800"
+concurrency:
+  group: twt-deliv-history
+  cancel-in-progress: false
+env:
+  PYTHON_VERSION: "3.11"
+  WORKER_URL:   ${{ secrets.WORKER_URL }}
+  WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
+jobs:
+  deliv-history:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: Install Dependencies
+        run: pip install httpx
+      - name: Delivery history
+        run: python pipeline_deliv_history.py --days "${{ github.event.inputs.days || '730' }}" --max "${{ github.event.inputs.max || '800' }}"
