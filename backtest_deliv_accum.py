@@ -42,7 +42,12 @@ from datetime import datetime
 import httpx
 import numpy as np
 
-from backtest_deliv_ad import CHUNKS, IST, HEADERS, WORKER_URL, build_panel, get, sma
+from zoneinfo import ZoneInfo
+
+CHUNKS = 8
+IST = ZoneInfo("Asia/Kolkata")
+WORKER_URL = os.environ.get("WORKER_URL", "").rstrip("/")
+HEADERS = {"X-Secret-Token": os.environ.get("WORKER_TOKEN", "")}
 
 HORIZONS = [20, 40, 60]
 WIN_N = 60            # look-ahead for a "big winner"
@@ -65,6 +70,73 @@ FEATURES = [  # name, label, thresholds (share above each)
     ("rng20", "20-session range (high ÷ low − 1)", [0.10, 0.15, 0.25]),
     ("hi", "close ÷ highest close (≤ 250 sessions)", [0.75, 0.85, 0.95]),
 ]
+
+
+# data helpers (same as backtest_deliv_ad.py; copied so this script runs on its own)
+async def get(client, name):
+    for attempt in range(4):
+        try:
+            r = await client.get(f"{WORKER_URL}/{name}", headers=HEADERS, timeout=180)
+            if r.status_code == 200:
+                print(f"  ↓ {name} ({len(r.content) / 1048576:.1f} MB)")
+                return r.json()
+            print(f"  {name}: HTTP {r.status_code}")
+        except httpx.HTTPError as e:
+            print(f"  {name}: {e.__class__.__name__}, retry {attempt + 1}")
+        await asyncio.sleep(2 ** attempt)
+    raise SystemExit(f"Could not download {name}")
+
+
+def sma(x, n):
+    """Trailing mean over n values incl. the current one; nan until n values exist or when any is missing."""
+    out = np.full(len(x), np.nan)
+    if len(x) < n:
+        return out
+    ok = ~np.isnan(x)
+    xs = np.where(ok, x, 0.0)
+    cs = np.concatenate([[0.0], np.cumsum(xs)])
+    cn = np.concatenate([[0], np.cumsum(ok)])
+    s = cs[n:] - cs[:-n]
+    c = cn[n:] - cn[:-n]
+    out[n - 1:] = np.where(c == n, s / n, np.nan)
+    return out
+
+
+def build_panel(chunks, deliv):
+    """→ dates (common calendar) and per-stock aligned arrays."""
+    ddates = deliv["dates"]
+    dset = set(ddates)
+    stocks = {}
+    for ch in chunks:
+        for sym, o in (ch.get("stocks") or {}).items():
+            if sym not in deliv["q"] or not o.get("d"):
+                continue
+            d = [str(x)[:10] for x in o["d"]]
+            order = np.argsort(d)
+            d = [d[i] for i in order]
+            arr = {k: np.array([np.nan if o[k][i] is None else float(o[k][i]) for i in order]) for k in ("h", "l", "c", "v") if k in o}
+            if len(arr) < 4:
+                continue
+            stocks[sym] = (d, arr)
+    cal = sorted({x for d, _ in stocks.values() for x in d if x in dset})
+    idx = {x: i for i, x in enumerate(cal)}
+    qpos = {x: i for i, x in enumerate(ddates)}
+    T = len(cal)
+    panel = {}
+    for sym, (d, a) in stocks.items():
+        H = np.full(T, np.nan); L = H.copy(); C = H.copy(); V = H.copy(); Q = H.copy()
+        qs = deliv["q"][sym]
+        for i, x in enumerate(d):
+            j = idx.get(x)
+            if j is None:
+                continue
+            H[j], L[j], C[j], V[j] = a["h"][i], a["l"][i], a["c"][i], a["v"][i]
+            q = qs[qpos[x]]
+            Q[j] = np.nan if q is None else float(q)
+        if np.count_nonzero(~np.isnan(C)) < 60:
+            continue
+        panel[sym] = {"H": H, "L": L, "C": C, "V": V, "Q": Q}
+    return cal, panel
 
 
 def roll(M, n, fn):
