@@ -1,416 +1,264 @@
 """
-backtest_deliv_ad.py: tests the accumulation / distribution idea on 2 years of NSE delivery data (v2, three tests).
+backtest_deliv_accum.py: looks for an "accumulation template" in delivery data — what the delivery numbers looked like
+before the big, lasting moves of the last two years, and whether that look picks winners ahead of time.
 
-  Test A — single day: does one accumulation / distribution day predict the stock's next 5 / 10 / 20 sessions?
-  Test B — build-up over days, per stock: the count of (accumulation − distribution) days, or the net delivered value,
-           over the last 10 / 20 sessions. Stocks are ranked into fifths; does the top fifth beat the bottom fifth?
-  Test C — groups (sectors, industries, market-cap buckets): does a group's net delivery flow over the last
-           10 / 20 sessions line up with how the group does next (rank correlation across groups, top 3 − bottom 3)?
-  B and C use non-overlapping dates (a new ranking every h sessions for an h-session look-ahead), so each period
-  counts once.
+The idea (Lalit): smart money buys over weeks, so the short delivery average (10 / 20 days) should rise over the long
+one (50 days) before a real move; a one- or two-day algo spike should not look like that.
 
-Test A details:
+Part 1 — winners, looked at from the launch day:
+  A "big winner" launch is a day t where, over the next 60 sessions, the stock gains at least WIN_PEAK (50%) at its best
+  close AND still holds at least WIN_HOLD (30%) on session 60 (so a pump that gives it all back does not count).
+  The launch is the day of each run of such days with the best 60-session peak (the base low right before the move);
+  at most one launch per stock per 60 sessions.
+  For every launch, the features below are read on day t; the same features are read on every eligible stock-day.
+  For each feature and threshold: share of winner launches above it, share of all stock-days above it, and the lift
+  (winner share ÷ all share). Lift well over 1 = the feature is common before big moves and rare otherwise.
 
-Rule being tested (Raj Soni's):
-  Accumulation day: delivery qty > k × SMA20(delivery qty)   AND   (close − low) ÷ (high − low) ≥ p
-  Distribution day: delivery qty > k × SMA20(delivery qty)   AND   (high − close) ÷ (high − low) ≥ p
-  k ∈ {1, 1.5, 2}, p ∈ {0.50, 0.60, 0.70, 0.75}  →  12 combinations, each for accumulation and distribution.
-  SMA20 includes the day itself (same as TradingView's ta.sma on volume).
+Part 2 — rules, tested forward (does the template pick winners?):
+  Each rule fires on a day; a stock's signal counts once in 20 sessions. For each rule: signals, the excess return
+  (vs the average eligible stock that day) after 20 / 40 / 60 sessions, how often a signal became a big winner
+  (as defined above) vs the base rate of all stock-days, the t-stat of the 40-session excess on daily averages,
+  and the two halves of the period separately. A rule is "Stable" when both halves agree and |t| ≥ 3.
 
-What is measured for every signal day:
-  Forward return after 5, 10 and 20 sessions (from that day's close), minus the average forward return of all
-  stocks in the test universe over the same days ("excess return"). Each return is capped at ±50% so one split or
-  bad bar cannot swing an average. A stock's signal counts once in 5 sessions (repeats inside 5 sessions are skipped).
-  Accumulation works if its excess return is positive; distribution works if it is negative.
+Features (Q = delivered qty, V = volume, DP = Q ÷ V; SMAs include the day itself):
+  r10  = SMA10(Q) ÷ SMA50(Q)          r20  = SMA20(Q) ÷ SMA50(Q)
+  dpr  = SMA20(DP) ÷ SMA50(DP)         (delivery % rising, not just volume)
+  up10 = sessions of the last 10 where SMA10(Q) > SMA50(Q)   (a lasting build-up, not one spike)
+  spk  = max single-day Q of the last 10 ÷ SMA50(Q)   (one huge day — the algo pattern)
+  ma50 = close ÷ SMA50(close)          rng20 = 20-session high ÷ low − 1 (tight base when small)
+  hi   = close ÷ highest close so far in the data (max 250 sessions)
 
-Checks against luck / over-fitting:
-  - Baselines: all stock-days, "high delivery only" (no close filter) and "strong close only" (no delivery filter).
-  - The two years are split in half: a combination is only called stable when its edge has the same sign
-    in both halves.
-
-Universe: NSE stocks with a 20-day median traded value of at least ₹1 Cr and price ≥ ₹20 on the signal day.
-
-Data (R2, via the Worker): ohlc_1..8.json (stock OHLCV), deliv_history.json (pipeline_deliv_history.py),
-screener_feed.json (sector, industry, market cap). A past day's market cap = today's × that day's close ÷ today's.
-Output: a table in the run log and in the GitHub job summary, and delivery_backtest.json on R2 (every number).
-Env: WORKER_URL, WORKER_TOKEN.   Run: python backtest_deliv_ad.py   (--no-upload: don't write the JSON to R2)
+Universe: 20-day median traded value ≥ ₹1 Cr and price ≥ ₹20 on the day. Returns capped at ±100% for averages.
+Data (R2, via the Worker): ohlc_1..8.json, deliv_history.json. Output: the run log, the GitHub job summary and
+delivery_accum_backtest.json on R2.   Env: WORKER_URL, WORKER_TOKEN.   Run: python backtest_deliv_accum.py [--no-upload]
 """
 import asyncio
 import json
 import os
 import sys
+import warnings
 from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import httpx
 import numpy as np
 
-KS = [1.0, 1.5, 2.0]
-PS = [0.50, 0.60, 0.70, 0.75]
-HORIZONS = [5, 10, 20]
-CHUNKS = 8
+from backtest_deliv_ad import CHUNKS, IST, HEADERS, WORKER_URL, build_panel, get, sma
+
+HORIZONS = [20, 40, 60]
+WIN_N = 60            # look-ahead for a "big winner"
+WIN_PEAK = 0.50       # best close within WIN_N sessions at least +50%...
+WIN_HOLD = 0.30       # ...and the close on session WIN_N still at least +30%
 MIN_TV_CR = 1.0
 MIN_PRICE = 20.0
-CAP = 0.50
-COOLDOWN = 5
-TMIN = 3.0       # many rules are tested at once, so a single |t| ≥ 2 would turn up by luck (random data did); 3 is the bar
-OUT_FILE = "delivery_backtest.json"
-IST = ZoneInfo("Asia/Kolkata")
+CAP = 1.0
+COOLDOWN = 20
+TMIN = 3.0
+OUT_FILE = "delivery_accum_backtest.json"
 
-WORKER_URL = os.environ.get("WORKER_URL", "").rstrip("/")
-HEADERS = {"X-Secret-Token": os.environ.get("WORKER_TOKEN", "")}
-
-
-async def get(client, name):
-    for attempt in range(4):
-        try:
-            r = await client.get(f"{WORKER_URL}/{name}", headers=HEADERS, timeout=180)
-            if r.status_code == 200:
-                print(f"  ↓ {name} ({len(r.content) / 1048576:.1f} MB)")
-                return r.json()
-            print(f"  {name}: HTTP {r.status_code}")
-        except httpx.HTTPError as e:
-            print(f"  {name}: {e.__class__.__name__}, retry {attempt + 1}")
-        await asyncio.sleep(2 ** attempt)
-    raise SystemExit(f"Could not download {name}")
+FEATURES = [  # name, label, thresholds (share above each)
+    ("r10", "SMA10 ÷ SMA50 delivery qty", [1.0, 1.2, 1.5, 2.0]),
+    ("r20", "SMA20 ÷ SMA50 delivery qty", [1.0, 1.2, 1.5, 2.0]),
+    ("dpr", "SMA20 ÷ SMA50 delivery %", [1.0, 1.1, 1.2]),
+    ("up10", "days of last 10 with SMA10 > SMA50 (qty)", [5, 8, 10]),
+    ("spk", "biggest delivery day of last 10 ÷ SMA50", [2, 3, 5]),
+    ("ma50", "close ÷ SMA50 close", [1.0, 1.05, 1.15]),
+    ("rng20", "20-session range (high ÷ low − 1)", [0.10, 0.15, 0.25]),
+    ("hi", "close ÷ highest close (≤ 250 sessions)", [0.75, 0.85, 0.95]),
+]
 
 
-def sma(x, n):
-    """Trailing mean over n values incl. the current one; nan until n values exist or when any is missing."""
-    out = np.full(len(x), np.nan)
-    if len(x) < n:
-        return out
-    ok = ~np.isnan(x)
-    xs = np.where(ok, x, 0.0)
-    cs = np.concatenate([[0.0], np.cumsum(xs)])
-    cn = np.concatenate([[0], np.cumsum(ok)])
-    s = cs[n:] - cs[:-n]
-    c = cn[n:] - cn[:-n]
-    out[n - 1:] = np.where(c == n, s / n, np.nan)
+def roll(M, n, fn):
+    """Trailing window of n (incl. today) along axis 1; nan for the first n−1 sessions."""
+    out = np.full(M.shape, np.nan)
+    if M.shape[1] >= n:
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out[:, n - 1:] = fn(np.lib.stride_tricks.sliding_window_view(M, n, axis=1), axis=2)
     return out
 
 
-def build_panel(chunks, deliv):
-    """→ dates (common calendar) and per-stock aligned arrays."""
-    ddates = deliv["dates"]
-    dset = set(ddates)
-    stocks = {}
-    for ch in chunks:
-        for sym, o in (ch.get("stocks") or {}).items():
-            if sym not in deliv["q"] or not o.get("d"):
-                continue
-            d = [str(x)[:10] for x in o["d"]]
-            order = np.argsort(d)
-            d = [d[i] for i in order]
-            arr = {k: np.array([np.nan if o[k][i] is None else float(o[k][i]) for i in order]) for k in ("h", "l", "c", "v") if k in o}
-            if len(arr) < 4:
-                continue
-            stocks[sym] = (d, arr)
-    cal = sorted({x for d, _ in stocks.values() for x in d if x in dset})
-    idx = {x: i for i, x in enumerate(cal)}
-    qpos = {x: i for i, x in enumerate(ddates)}
-    T = len(cal)
-    panel = {}
-    for sym, (d, a) in stocks.items():
-        H = np.full(T, np.nan); L = H.copy(); C = H.copy(); V = H.copy(); Q = H.copy()
-        qs = deliv["q"][sym]
-        for i, x in enumerate(d):
-            j = idx.get(x)
-            if j is None:
-                continue
-            H[j], L[j], C[j], V[j] = a["h"][i], a["l"][i], a["c"][i], a["v"][i]
-            q = qs[qpos[x]]
-            Q[j] = np.nan if q is None else float(q)
-        if np.count_nonzero(~np.isnan(C)) < 60:
-            continue
-        panel[sym] = {"H": H, "L": L, "C": C, "V": V, "Q": Q}
-    return cal, panel
-
-
-def run(cal, panel):
-    T = len(cal)
-    syms = sorted(panel)
-    S = len(syms)
-    C = np.vstack([panel[s]["C"] for s in syms])
-    H = np.vstack([panel[s]["H"] for s in syms])
-    L = np.vstack([panel[s]["L"] for s in syms])
-    V = np.vstack([panel[s]["V"] for s in syms])
-    Q = np.vstack([panel[s]["Q"] for s in syms])
-    tv = C * V / 1e7                                                  # traded value, ₹ Cr
-    tvmed = np.full((S, T), np.nan)
-    if T >= 20:
-        with np.errstate(all="ignore"), __import__("warnings").catch_warnings():
-            __import__("warnings").simplefilter("ignore")
-            tvmed[:, 19:] = np.nanmedian(np.lib.stride_tricks.sliding_window_view(tv, 20, axis=1), axis=2)
-    elig = (tvmed >= MIN_TV_CR) & (C >= MIN_PRICE)
-    qsma = np.vstack([sma(row, 20) for row in Q])
-    rng = H - L
-    with np.errstate(invalid="ignore", divide="ignore"):
-        cpos = np.where(rng > 0, (C - L) / rng, np.nan)              # 0 = closed at the low, 1 = at the high
-        qrat = Q / qsma
-    fwd = {}
-    for h in HORIZONS:
-        r = np.full((S, T), np.nan)
-        with np.errstate(invalid="ignore", divide="ignore"):
-            r[:, :T - h] = C[:, h:] / C[:, :T - h] - 1
-        r = np.clip(r, -CAP, CAP)
-        r[~elig] = np.nan
-        mkt = np.nanmean(r, axis=0)
-        fwd[h] = r - mkt[None, :]                                     # excess vs the universe that day
-    half = T // 2
-
-    def cooldown(mask):
-        out = np.zeros_like(mask)
-        for i in range(S):
-            last = -10**9
-            for t in np.flatnonzero(mask[i]):
-                if t - last >= COOLDOWN:
-                    out[i, t] = True
-                    last = t
-        return out
-
-    def stats(mask, label, side):
-        mask = mask & elig & ~np.isnan(fwd[HORIZONS[-1]])             # needs a full 20-session look-ahead
-        mask = cooldown(mask)
-        n = int(mask.sum())
-        row = {"label": label, "side": side, "signals": n, "stocks": int(mask.any(axis=1).sum())}
-        sgn = 1 if side == "acc" else -1
-        for h in HORIZONS:
-            x = fwd[h][mask]
-            row[f"ex{h}"] = float(np.nanmean(x) * 100) if n else None
-            row[f"hit{h}"] = float(np.nanmean(sgn * x > 0) * 100) if n else None
-        x = fwd[10][mask]
-        # t-stat of the 10D excess; signals overlap in time, so it is computed on daily averages (one value per day)
-        dm = np.array([np.nanmean(fwd[10][:, t][mask[:, t]]) for t in np.flatnonzero(mask.any(axis=0))]) if n else np.array([])
-        row["t10"] = float(np.nanmean(dm) / (np.nanstd(dm, ddof=1) / np.sqrt(len(dm)))) if len(dm) > 20 and np.nanstd(dm) > 0 else None
-        for name, sl in (("h1", slice(0, half)), ("h2", slice(half, T))):
-            m = np.zeros_like(mask); m[:, sl] = mask[:, sl]
-            x = fwd[10][m]
-            row[f"ex10_{name}"] = float(np.nanmean(x) * 100) if m.sum() else None
-            row[f"n_{name}"] = int(m.sum())
-        a, b = row["ex10_h1"], row["ex10_h2"]
-        # stable = same sign in both halves AND the full-period edge is unlikely to be luck (|t| ≥ TMIN)
-        row["stable"] = bool(a is not None and b is not None and a * sgn > 0 and b * sgn > 0 and row["t10"] is not None and row["t10"] * sgn >= TMIN)
-        return row
-
-    rows = []
-    allm = elig & ~np.isnan(cpos)
-    base = stats(allm, "All stock-days (baseline)", "acc")
-    rows.append(base)
-    for k in KS:
-        rows.append(stats(allm & (qrat > k), f"High delivery only (k={k:g})", "acc"))
-    for p in PS:
-        rows.append(stats(allm & (cpos >= p), f"Strong close only (p={p:.0%})", "acc"))
-    for side in ("acc", "dist"):
-        for k in KS:
-            for p in PS:
-                cond = (qrat > k) & ((cpos >= p) if side == "acc" else ((1 - cpos) >= p))
-                r = stats(allm & cond, f"{'Accumulation' if side == 'acc' else 'Distribution'} k={k:g} p={p:.0%}", side)
-                r["k"], r["p"] = k, p
-                rows.append(r)
-    ctx = {"syms": syms, "C": C, "Q": Q, "V": V, "cpos": cpos, "qrat": qrat, "elig": elig, "fwd": fwd, "T": T, "half": half}
-    return rows, {"stocks": S, "days": T, "from": cal[0], "to": cal[-1], "split": cal[half]}, ctx
+def fwd_window(M, n, fn):
+    """fn over sessions t+1 … t+n; nan when the window runs past the data."""
+    out = np.full(M.shape, np.nan)
+    T = M.shape[1]
+    if T > n:
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out[:, :T - n] = fn(np.lib.stride_tricks.sliding_window_view(M[:, 1:], n, axis=1), axis=2)
+    return out
 
 
 def tstat(x):
-    x = np.asarray([v for v in x if v is not None and np.isfinite(v)])
-    if len(x) < 6 or np.std(x, ddof=1) == 0:
+    x = x[~np.isnan(x)]
+    if len(x) < 20 or np.std(x) == 0:
         return None
     return float(np.mean(x) / (np.std(x, ddof=1) / np.sqrt(len(x))))
 
 
-def winsum(M, W):
-    """Rolling sum over the last W sessions incl. today (nan-safe, nan until W sessions exist)."""
-    S, T = M.shape
-    z = np.where(np.isnan(M), 0.0, M)
-    cs = np.concatenate([np.zeros((S, 1)), np.cumsum(z, axis=1)], axis=1)
-    out = np.full((S, T), np.nan)
-    if T >= W:
-        out[:, W - 1:] = cs[:, W:] - cs[:, :-W]
+def features(C, H, L, V, Q):
+    S, T = C.shape
+    sm = lambda M, n: np.vstack([sma(r, n) for r in M])
+    with np.errstate(all="ignore"):
+        q10, q20, q50 = sm(Q, 10), sm(Q, 20), sm(Q, 50)
+        dp = np.where(V > 0, Q / V, np.nan)
+        f = {"r10": q10 / q50, "r20": q20 / q50, "dpr": sm(dp, 20) / sm(dp, 50)}
+        above = np.where(np.isnan(q10) | np.isnan(q50), np.nan, (q10 > q50).astype(float))
+        f["up10"] = roll(above, 10, np.sum)
+        f["spk"] = roll(Q, 10, np.nanmax) / q50
+        f["ma50"] = C / sm(C, 50)
+        f["rng20"] = roll(H, 20, np.nanmax) / roll(L, 20, np.nanmin) - 1
+        hh = np.full((S, T), np.nan)
+        for t in range(T):
+            hh[:, t] = np.nanmax(C[:, max(0, t - 249):t + 1], axis=1)
+        f["hi"] = C / hh
+    return f
+
+
+def cooldown(mask, gap):
+    out = np.zeros_like(mask)
+    for i in np.flatnonzero(mask.any(axis=1)):
+        last = -10**9
+        for t in np.flatnonzero(mask[i]):
+            if t - last >= gap:
+                out[i, t] = True
+                last = t
     return out
 
 
-def ranks(x):
-    r = np.empty(len(x)); r[np.argsort(x, kind="mergesort")] = np.arange(len(x)); return r
+def run(cal, panel):
+    syms = sorted(panel)
+    C, H, L, V, Q = (np.vstack([panel[s][k] for s in syms]) for k in ("C", "H", "L", "V", "Q"))
+    S, T = C.shape
+    tvmed = roll(C * V / 1e7, 20, np.nanmedian)
+    elig = (tvmed >= MIN_TV_CR) & (C >= MIN_PRICE)
+    F = features(C, H, L, V, Q)
+    with np.errstate(all="ignore"):
+        peak = fwd_window(C, WIN_N, np.nanmax) / C - 1
+        hold = np.full((S, T), np.nan)
+        hold[:, :T - WIN_N] = C[:, WIN_N:] / C[:, :T - WIN_N] - 1
+    known = elig & ~np.isnan(peak) & ~np.isnan(hold) & ~np.isnan(F["r10"])     # full look-ahead and 50 sessions of history
+    winner = known & (peak >= WIN_PEAK) & (hold >= WIN_HOLD)
+    # launch = in each run of winner days (gaps up to 5 sessions), the day with the best 60-session peak: the base low
+    # right before the move; then at most one launch per stock per WIN_N sessions
+    best = np.zeros_like(winner)
+    for i in np.flatnonzero(winner.any(axis=1)):
+        ts = np.flatnonzero(winner[i])
+        groups = np.split(ts, np.flatnonzero(np.diff(ts) > 5) + 1)
+        for g in groups:
+            best[i, g[np.argmax(peak[i, g])]] = True
+    launch = cooldown(best, WIN_N)
+    fwd = {}
+    for h in HORIZONS:
+        r = np.full((S, T), np.nan)
+        with np.errstate(all="ignore"):
+            r[:, :T - h] = C[:, h:] / C[:, :T - h] - 1
+        r = np.clip(r, -CAP, CAP)
+        r[~elig] = np.nan
+        fwd[h] = r - np.nanmean(r, axis=0)[None, :]
+    meta = {"stocks": S, "sessions": T, "first": cal[0], "last": cal[-1], "known_days": int(known.sum()),
+            "launches": int(launch.sum()), "launch_stocks": int(launch.any(axis=1).sum()),
+            "winner_rate": float(winner.sum() / max(1, known.sum()) * 100)}
 
+    # Part 1: winners vs everyone
+    part1 = []
+    for name, label, ths in FEATURES:
+        x_all, x_win = F[name][known], F[name][launch]
+        row = {"feature": name, "label": label,
+               "median_win": float(np.nanmedian(x_win)) if x_win.size else None,
+               "median_all": float(np.nanmedian(x_all)) if x_all.size else None, "th": []}
+        for th in ths:
+            pw = float(np.nanmean(x_win >= th) * 100) if x_win.size else None
+            pa = float(np.nanmean(x_all >= th) * 100) if x_all.size else None
+            row["th"].append({"th": th, "win": pw, "all": pa, "lift": (pw / pa) if pw is not None and pa else None})
+        part1.append(row)
+    # the same features 10 sessions before the launch (is the build-up early enough to act on?)
+    early = np.zeros_like(launch)
+    ii, tt = np.nonzero(launch)
+    ok = tt >= 10
+    early[ii[ok], tt[ok] - 10] = True
+    for row in part1:
+        x = F[row["feature"]][early]
+        row["median_win_t10"] = float(np.nanmedian(x)) if x.size else None
 
-def spearman(a, b):
-    if len(a) < 5:
-        return None
-    ra, rb = ranks(a), ranks(b)
-    if np.std(ra) == 0 or np.std(rb) == 0:
-        return None
-    return float(np.corrcoef(ra, rb)[0, 1])
-
-
-def dates_for(T, start, h):
-    """Non-overlapping ranking dates: every h sessions, each with a full h-session look-ahead."""
-    return list(range(start, T - h, h))
-
-
-def test_b(ctx):
-    """Per stock: score over the last W sessions → fifths → forward excess return of each fifth."""
-    C, Q, V, cpos, qrat, elig, fwd, T, half = (ctx[k] for k in ("C", "Q", "V", "cpos", "qrat", "elig", "fwd", "T", "half"))
-    S = C.shape[0]
-    prev = np.full_like(C, np.nan); prev[:, 1:] = C[:, :-1]
+    # Part 2: rules forward
+    r10, r20, dpr, up10, spk, ma50, rng20 = (F[k] for k in ("r10", "r20", "dpr", "up10", "spk", "ma50", "rng20"))
+    prev = lambda M: np.concatenate([np.full((S, 1), np.nan), M[:, :-1]], axis=1)
     with np.errstate(invalid="ignore"):
-        up, dn = C > prev, C < prev
-        sval = np.where(up, 1.0, np.where(dn, -1.0, 0.0)) * Q * C / 1e7      # signed delivered value, ₹ Cr
-        tval = V * C / 1e7
-    measures = []
-    for W in (10, 20):
-        for k in (1.0, 1.5, 2.0):
-            for p in (0.5, 0.7):
-                with np.errstate(invalid="ignore"):
-                    A = ((qrat > k) & (cpos >= p)).astype(float); D = ((qrat > k) & ((1 - cpos) >= p)).astype(float)
-                A[np.isnan(qrat) | np.isnan(cpos)] = np.nan; D[np.isnan(qrat) | np.isnan(cpos)] = np.nan
-                measures.append((f"A − D days, last {W} (k={k:g}, p={p:.0%})", winsum(A, W) - winsum(D, W)))
-        with np.errstate(invalid="ignore", divide="ignore"):
-            measures.append((f"Net delivered value ÷ traded value, last {W}", winsum(sval, W) / winsum(tval, W)))
-    rng = np.random.default_rng(7)
-    jitter = rng.random(C.shape) * 1e-6                                         # breaks ties between equal counts
-    rows = []
-    for label, sc in measures:
-        row = {"label": label}
-        for h in (10, 20):
-            spreads, qmeans, halves = [], [[] for _ in range(5)], {"h1": [], "h2": []}
-            for t in dates_for(T, 40, h):
-                ok = elig[:, t] & ~np.isnan(sc[:, t]) & ~np.isnan(fwd[h][:, t])
-                if ok.sum() < 100:
-                    continue
-                x = sc[ok, t] + jitter[ok, t]; y = fwd[h][ok, t]
-                q = np.minimum((ranks(x) / len(x) * 5).astype(int), 4)
-                m = [float(np.mean(y[q == i])) for i in range(5)]
-                for i in range(5):
-                    qmeans[i].append(m[i])
-                spreads.append(m[4] - m[0]); halves["h1" if t < half else "h2"].append(m[4] - m[0])
-            row[f"q{h}"] = [float(np.mean(v) * 100) if v else None for v in qmeans]
-            row[f"spread{h}"] = float(np.mean(spreads) * 100) if spreads else None
-            row[f"t{h}"] = tstat(spreads)
-            row[f"n{h}"] = len(spreads)
-            row[f"h1_{h}"] = float(np.mean(halves["h1"]) * 100) if halves["h1"] else None
-            row[f"h2_{h}"] = float(np.mean(halves["h2"]) * 100) if halves["h2"] else None
-            a, b, tt = row[f"h1_{h}"], row[f"h2_{h}"], row[f"t{h}"]
-            row[f"stable{h}"] = bool(a is not None and b is not None and tt is not None and a * b > 0 and abs(tt) >= TMIN)
-        rows.append(row)
-    return rows
+        cross10 = (r10 > 1) & (prev(r10) <= 1)
+        cross20 = (r20 > 1) & (prev(r20) <= 1)
+        trend = ma50 >= 1.0
+        tight = rng20 <= 0.15
+        nospike = spk < 3
+        rules = [
+            ("All stock-days (baseline)", np.ones((S, T), bool)),
+            ("SMA10 crosses over SMA50 (delivery qty)", cross10),
+            ("SMA20 crosses over SMA50 (delivery qty)", cross20),
+            ("SMA20 > 1.2 × SMA50", r20 >= 1.2),
+            ("SMA20 > 1.5 × SMA50", r20 >= 1.5),
+            ("SMA10 > SMA50 on 8+ of last 10 days", up10 >= 8),
+            ("SMA10 > SMA50 on 8+ of 10, no spike (max day < 3× SMA50)", (up10 >= 8) & nospike),
+            ("SMA20 > 1.2 × SMA50 and delivery % rising", (r20 >= 1.2) & (dpr >= 1.1)),
+            ("SMA20 crosses SMA50 + close > SMA50", cross20 & trend),
+            ("SMA20 crosses SMA50 + close > SMA50 + tight 20d range", cross20 & trend & tight),
+            ("SMA10 > SMA50 8+/10, no spike, close > SMA50, tight", (up10 >= 8) & nospike & trend & tight),
+            ("SMA20 > 1.2 × SMA50, delivery % rising, close > SMA50, tight", (r20 >= 1.2) & (dpr >= 1.1) & trend & tight),
+            ("Close > SMA50 + tight 20d range (no delivery rule)", trend & tight),
+        ]
+    half = T // 2
+    part2 = []
+    for label, m in rules:
+        m = cooldown(m & known, COOLDOWN) if label != rules[0][0] else (m & known)
+        n = int(m.sum())
+        row = {"rule": label, "signals": n, "stocks": int(m.any(axis=1).sum())}
+        for h in HORIZONS:
+            row[f"ex{h}"] = float(np.nanmean(fwd[h][m]) * 100) if n else None
+        row["win"] = float(np.mean(winner[m]) * 100) if n else None
+        row["lift"] = row["win"] / meta["winner_rate"] if n and meta["winner_rate"] else None
+        dm = np.array([np.nanmean(fwd[40][:, t][m[:, t]]) for t in np.flatnonzero(m.any(axis=0))]) if n else np.array([])
+        row["t40"] = tstat(dm)
+        for nm, sl in (("h1", slice(0, half)), ("h2", slice(half, T))):
+            mm = np.zeros_like(m); mm[:, sl] = m[:, sl]
+            row[f"ex40_{nm}"] = float(np.nanmean(fwd[40][mm]) * 100) if mm.sum() else None
+            row[f"win_{nm}"] = float(np.mean(winner[mm]) * 100) if mm.sum() else None
+        a, b = row["ex40_h1"], row["ex40_h2"]
+        row["stable"] = bool(a is not None and b is not None and a > 0 and b > 0 and row["t40"] is not None and row["t40"] >= TMIN)
+        part2.append(row)
 
-
-def test_c(ctx, info):
-    """Groups: net delivered value over the last W sessions ÷ group market cap vs the group's next h sessions."""
-    syms, C, Q, cpos, qrat, elig, fwd, T, half = (ctx[k] for k in ("syms", "C", "Q", "cpos", "qrat", "elig", "fwd", "T", "half"))
-    prev = np.full_like(C, np.nan); prev[:, 1:] = C[:, :-1]
-    with np.errstate(invalid="ignore"):
-        sval = np.where(C > prev, 1.0, np.where(C < prev, -1.0, 0.0)) * Q * C / 1e7
-        A = ((qrat > 1.5) & (cpos >= 0.6)).astype(float); D = ((qrat > 1.5) & ((1 - cpos) >= 0.6)).astype(float)
-    last = np.array([C[i, np.flatnonzero(~np.isnan(C[i]))[-1]] if np.any(~np.isnan(C[i])) else np.nan for i in range(len(syms))])
-    mcap_now = np.array([info.get(s, {}).get("mcap") or np.nan for s in syms], dtype=float)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        mcap_t = mcap_now[:, None] * C / last[:, None]                         # market cap on each day
-    sector = [info.get(s, {}).get("sector") or "" for s in syms]
-    industry = [info.get(s, {}).get("industry") or "" for s in syms]
-    BK = [100000, 50000, 25000, 10000, 5000, 1000, 300, 100, 0]
-    BL = [">1L", "50K–1L", "25K–50K", "10K–25K", "5K–10K", "1K–5K", "300–1K", "100–300", "<100"]
-    out = []
-    for gname in ("Sector", "Industry", "Market-cap bucket"):
-        for W in (10, 20):
-            fl = winsum(sval, W)
-            ad = winsum(A, W) - winsum(D, W)
-            for mname in ("Net delivered value ÷ group mcap", "Share of stocks with more A than D days"):
-                row = {"label": f"{gname} · {mname} · last {W}"}
-                for h in (10, 20):
-                    ics, tops, halves = [], [], {"h1": [], "h2": []}
-                    for t in dates_for(T, 40, h):
-                        ok = elig[:, t] & ~np.isnan(fwd[h][:, t]) & ~np.isnan(mcap_t[:, t]) & ~np.isnan(fl[:, t])
-                        if gname == "Market-cap bucket":
-                            keys = np.array([next((BL[j] for j, lo in enumerate(BK) if m >= lo), "") if np.isfinite(m) else "" for m in mcap_t[:, t]])
-                        else:
-                            keys = np.array(sector if gname == "Sector" else industry)
-                        gx, gy = [], []
-                        for g in set(keys[ok]):
-                            if not g:
-                                continue
-                            m = ok & (keys == g)
-                            if m.sum() < 5:
-                                continue
-                            if mname.startswith("Net"):
-                                gx.append(np.nansum(fl[m, t]) / np.nansum(mcap_t[m, t]))
-                            else:
-                                gx.append(float(np.mean(ad[m, t] > 0) - np.mean(ad[m, t] < 0)))
-                            gy.append(float(np.mean(fwd[h][m, t])))
-                        ic = spearman(np.array(gx), np.array(gy))
-                        if ic is None:
-                            continue
-                        ics.append(ic)
-                        o = np.argsort(gx)
-                        tb = (np.mean(np.array(gy)[o[-3:]]) - np.mean(np.array(gy)[o[:3]])) * 100
-                        tops.append(tb); halves["h1" if t < half else "h2"].append(ic)
-                    row[f"ic{h}"] = float(np.mean(ics)) if ics else None
-                    row[f"t{h}"] = tstat(ics)
-                    row[f"pos{h}"] = float(np.mean(np.array(ics) > 0) * 100) if ics else None
-                    row[f"tb{h}"] = float(np.mean(tops)) if tops else None
-                    row[f"n{h}"] = len(ics)
-                    row[f"h1_{h}"] = float(np.mean(halves["h1"])) if halves["h1"] else None
-                    row[f"h2_{h}"] = float(np.mean(halves["h2"])) if halves["h2"] else None
-                    a, b, tt = row[f"h1_{h}"], row[f"h2_{h}"], row[f"t{h}"]
-                    row[f"stable{h}"] = bool(a is not None and b is not None and tt is not None and a * b > 0 and abs(tt) >= TMIN)
-                out.append(row)
-    return out
-
-
-def table_b(rows):
-    out = ["", "### Test B · build-up over days, per stock (fifths)",
-           "Each period every stock is ranked on the score and split into fifths. Spread = top fifth − bottom fifth, "
-           "forward excess return in %, averaged over non-overlapping periods. A working accumulation score has a "
-           "positive spread; |t| ≥ 3 and the same sign in both halves = Stable.", "",
-           "| Score | Q1 (low) 20D | Q3 20D | Q5 (high) 20D | Spread 10D | t | Spread 20D | t | 20D 1st half | 20D 2nd half | Stable 10D / 20D |",
-           "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:-:|"]
-    for r in rows:
-        q = r["q20"]
-        out.append(f"| {r['label']} | {fmt(q[0])} | {fmt(q[2])} | {fmt(q[4])} | {fmt(r['spread10'])} | {fmt(r['t10'], 1)} | "
-                   f"{fmt(r['spread20'])} | {fmt(r['t20'], 1)} | {fmt(r['h1_20'])} | {fmt(r['h2_20'])} | "
-                   f"{'✓' if r['stable10'] else '·'} / {'✓' if r['stable20'] else '·'} |")
-    if rows:
-        out.append(f"\nPeriods: {rows[0]['n10']} (10D), {rows[0]['n20']} (20D).")
-    return "\n".join(out)
-
-
-def table_c(rows):
-    out = ["", "### Test C · groups (sectors, industries, market-cap buckets)",
-           "Each period groups (5+ stocks) are ranked on their delivery flow. IC = rank correlation between flow and the "
-           "group's next forward excess return (+1 = perfect, 0 = none). Top 3 − Bottom 3 = return gap in %. "
-           "A / D days use k 1.5 / p 60%. |t| ≥ 3 and the same sign in both halves = Stable.", "",
-           "| Group · measure · window | IC 10D | t | IC 20D | t | % periods IC > 0 (20D) | Top 3 − Bottom 3 20D | IC 20D 1st half | 2nd half | Stable 10D / 20D |",
-           "|---|---:|---:|---:|---:|---:|---:|---:|---:|:-:|"]
-    for r in rows:
-        pos = "—" if r["pos20"] is None else str(round(r["pos20"])) + "%"
-        out.append(f"| {r['label']} | {fmt(r['ic10'], 3)} | {fmt(r['t10'], 1)} | {fmt(r['ic20'], 3)} | {fmt(r['t20'], 1)} | "
-                   f"{pos} | "
-                   f"{fmt(r['tb20'])} | {fmt(r['h1_20'], 3)} | {fmt(r['h2_20'], 3)} | "
-                   f"{'✓' if r['stable10'] else '·'} / {'✓' if r['stable20'] else '·'} |")
-    if rows:
-        out.append(f"\nPeriods: {rows[0]['n10']} (10D), {rows[0]['n20']} (20D).")
-    return "\n".join(out)
+    # winners list (for eyeballing charts): biggest launches with their features
+    top = []
+    for i, t in zip(*np.nonzero(launch)):
+        top.append({"symbol": syms[i], "date": cal[t], "peak": round(float(peak[i, t]) * 100, 1), "hold": round(float(hold[i, t]) * 100, 1),
+                    **{k: (None if np.isnan(F[k][i, t]) else round(float(F[k][i, t]), 3)) for k, _, _ in FEATURES}})
+    top.sort(key=lambda x: -x["peak"])
+    return part1, part2, top, meta
 
 
 def fmt(v, d=2):
-    return "—" if v is None else f"{v:+.{d}f}"
+    return "–" if v is None else f"{v:.{d}f}"
 
 
-def table(rows, meta):
-    out = [f"### Test A · single day (accumulation / distribution day → next sessions)",
-           f"{meta['stocks']} stocks · {meta['days']} sessions ({meta['from']} → {meta['to']}) · halves split at {meta['split']}",
-           "Excess = forward return minus the universe average for the same days, in %. Hit = share of signals that beat "
-           "the universe (accumulation) or lagged it (distribution); compare it with the baseline rows, not with 50%. "
-           "t = how far the 10D edge is from zero in noise units (one value per day); |t| ≥ 3 is needed for Stable (many rules are tested, so 2 is too easy to hit by luck). "
-           "Stable = same direction in both halves and |t| ≥ 3.", "",
-           "| Rule | Signals | Stocks | Excess 5D | Excess 10D | Excess 20D | Hit 10D | t (10D) | 10D 1st half | 10D 2nd half | Stable |",
-           "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:-:|"]
-    for r in rows:
-        hit = "—" if r["hit10"] is None else f"{r['hit10']:.1f}%"
-        out.append(f"| {r['label']} | {r['signals']:,} | {r['stocks']:,} | {fmt(r['ex5'])} | {fmt(r['ex10'])} | {fmt(r['ex20'])} | "
-                   f"{hit} | {fmt(r['t10'], 1)} | {fmt(r['ex10_h1'])} | {fmt(r['ex10_h2'])} | {'✓' if r['stable'] else ''} |")
-    return "\n".join(out)
+def tables(part1, part2, top, meta):
+    md = [f"## Accumulation template — delivery data ({meta['first']} → {meta['last']}, {meta['stocks']} stocks)\n",
+          f"Big winner = best close in {WIN_N} sessions ≥ +{WIN_PEAK*100:.0f}% and still ≥ +{WIN_HOLD*100:.0f}% on session {WIN_N}. "
+          f"**{meta['launches']} launches** in {meta['launch_stocks']} stocks; base rate {meta['winner_rate']:.2f}% of stock-days.\n",
+          "### Part 1 — what winners looked like on the launch day (vs all stock-days)\n",
+          "| Feature | Median winner (t) | Median winner (t−10) | Median all | Above threshold: winners / all / lift |", "|---|---|---|---|---|"]
+    for r in part1:
+        th = " · ".join(f"≥{x['th']}: {fmt(x['win'], 0)}% / {fmt(x['all'], 0)}% / **{fmt(x['lift'], 2)}×**" for x in r["th"])
+        md.append(f"| {r['label']} | {fmt(r['median_win'])} | {fmt(r['median_win_t10'])} | {fmt(r['median_all'])} | {th} |")
+    md += ["", "### Part 2 — rules tested forward (one signal per stock per 20 sessions)\n",
+           "| Rule | Signals | Ex 20D % | Ex 40D % | Ex 60D % | Became big winner % | Lift | t (40D) | 40D half 1 / 2 | Stable |",
+           "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in part2:
+        md.append(f"| {r['rule']} | {r['signals']} | {fmt(r['ex20'])} | {fmt(r['ex40'])} | {fmt(r['ex60'])} | {fmt(r['win'])} | "
+                  f"{fmt(r['lift'])}× | {fmt(r['t40'], 1)} | {fmt(r['ex40_h1'])} / {fmt(r['ex40_h2'])} | {'✅' if r['stable'] else '—'} |")
+    md += ["", "### Biggest winner launches (check these charts)\n", "| Stock | Launch | Peak % | Held % | r10 | r20 | dpr | up10 | spk | ma50 | rng20 |",
+           "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for x in top[:30]:
+        md.append(f"| {x['symbol']} | {x['date']} | {x['peak']} | {x['hold']} | {fmt(x['r10'])} | {fmt(x['r20'])} | {fmt(x['dpr'])} | "
+                  f"{fmt(x['up10'], 0)} | {fmt(x['spk'])} | {fmt(x['ma50'])} | {fmt(x['rng20'])} |")
+    md.append("\nNot a recommendation — research output only.")
+    return "\n".join(md)
 
 
 async def main():
@@ -420,26 +268,11 @@ async def main():
         print("Downloading data…")
         deliv = await get(client, "deliv_history.json")
         chunks = await asyncio.gather(*[get(client, f"ohlc_{i + 1}.json") for i in range(CHUNKS)])
-        feed = await get(client, "screener_feed.json")
-        rows_f = feed if isinstance(feed, list) else (feed.get("stocks") or feed.get("data") or list(feed.values()) if isinstance(feed, dict) else [])
-        info = {}
-        for r in rows_f:
-            if isinstance(r, dict) and (r.get("symbol") or r.get("stock")):
-                try:
-                    m = float(r.get("mcap")) if r.get("mcap") is not None else None
-                except (TypeError, ValueError):
-                    m = None
-                info[str(r.get("symbol") or r.get("stock")).upper()] = {"sector": r.get("sector") or "", "industry": r.get("industry") or "", "mcap": m}
-        print(f"  feed: {len(info)} stocks with sector / industry / mcap")
         print("Aligning…")
         cal, panel = build_panel(chunks, deliv)
-        print(f"  {len(panel)} stocks with OHLC and delivery data, {len(cal)} common sessions")
-        rows, meta, ctx = run(cal, panel)
-        print("Test B…")
-        rows_b = test_b(ctx)
-        print("Test C…")
-        rows_c = test_c(ctx, info)
-        md = table(rows, meta) + "\n" + table_b(rows_b) + "\n" + table_c(rows_c)
+        print(f"  {len(panel)} stocks, {len(cal)} sessions")
+        part1, part2, top, meta = run(cal, panel)
+        md = tables(part1, part2, top, meta)
         print("\n" + md + "\n")
         summ = os.environ.get("GITHUB_STEP_SUMMARY")
         if summ:
@@ -447,8 +280,9 @@ async def main():
                 f.write(md + "\n")
         if "--no-upload" not in sys.argv:
             body = json.dumps({"v": 1, "built": datetime.now(IST).isoformat(timespec="seconds"), "meta": meta,
-                               "settings": {"ks": KS, "ps": PS, "horizons": HORIZONS, "min_tv_cr": MIN_TV_CR, "min_price": MIN_PRICE,
-                                            "cap": CAP, "cooldown": COOLDOWN}, "rows": rows, "test_b": rows_b, "test_c": rows_c})
+                               "settings": {"win_n": WIN_N, "win_peak": WIN_PEAK, "win_hold": WIN_HOLD, "horizons": HORIZONS,
+                                            "min_tv_cr": MIN_TV_CR, "min_price": MIN_PRICE, "cooldown": COOLDOWN},
+                               "part1": part1, "part2": part2, "winners": top})
             r = await client.post(f"{WORKER_URL}?file={OUT_FILE}", headers={**HEADERS, "Content-Type": "application/json"},
                                   content=body.encode(), timeout=120)
             print(f"{OUT_FILE}: HTTP {r.status_code}")
