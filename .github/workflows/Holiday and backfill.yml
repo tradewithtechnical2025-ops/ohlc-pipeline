@@ -56,6 +56,22 @@ jobs:
             echo "nse_holidays.json unchanged — nothing to commit"
           fi
 
+      # The chart page (twtchart) reads nse_holidays.json from R2 so the future
+      # dates of a daily chart skip exchange holidays. Uploaded every run (not
+      # only on change) so R2 always has the latest list. Same upload as
+      # pipeline.py's r2_upload(): POST to WORKER_URL?file=… with X-Secret-Token.
+      # A failed upload never stops the backfill below.
+      - name: Upload nse_holidays.json to R2 (chart page reads it)
+        continue-on-error: true
+        run: |
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+            "${WORKER_URL%/}?file=nse_holidays.json" \
+            -H "X-Secret-Token: ${WORKER_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data-binary @nse_holidays.json)
+          echo "R2 upload nse_holidays.json -> HTTP $code"
+          [ "$code" = "200" ]
+
       - name: Backfill Missing OHLC
         uses: nick-fields/retry@v3
         with:
