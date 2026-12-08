@@ -1,12 +1,11 @@
-name: Delivery A/D Backtest
-# Tests the delivery accumulation / distribution idea on deliv_history.json + OHLC: A single days, B build-up per stock,
-# C groups (sectors, industries, market-cap buckets).
-# The result table shows in this run's summary page and log; every number also goes to delivery_backtest.json on R2.
-# Run by hand after deliv_history.json is built.
+name: Delivery Accumulation Template Backtest
+# Looks for an accumulation template in deliv_history.json + OHLC: what delivery looked like before the big, lasting
+# moves (Part 1), and whether rules built on it pick winners ahead of time (Part 2).
+# The result shows in this run's summary page and log; every number also goes to delivery_accum_backtest.json on R2.
 on:
   workflow_dispatch:
 concurrency:
-  group: twt-deliv-backtest
+  group: twt-deliv-accum-backtest
   cancel-in-progress: true
 env:
   PYTHON_VERSION: "3.11"
@@ -26,4 +25,4 @@ jobs:
       - name: Install Dependencies
         run: pip install httpx numpy
       - name: Backtest
-        run: python backtest_deliv_ad.py
+        run: python backtest_deliv_accum.py
