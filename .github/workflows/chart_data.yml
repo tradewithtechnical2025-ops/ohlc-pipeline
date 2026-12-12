@@ -50,6 +50,7 @@ jobs:
       - name: Run pipeline_chart.py
         env:
           UPSTOX_TOKEN: ${{ secrets.UPSTOX_TOKEN }}
+          FINEDGE_TOKEN: ${{ secrets.FINEDGE_TOKEN }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
           WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
           MODE: ${{ github.event.inputs.mode || 'daily' }}
