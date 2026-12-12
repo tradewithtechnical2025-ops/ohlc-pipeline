@@ -864,7 +864,7 @@ async def _vwap_store(client, today):
             _VWAP_STORE = {}
     return _VWAP_STORE
 
-async def upload_all_chunks(client, all_data, today):
+async def upload_all_chunks(client, all_data, today, force_base=False):
     symbols = sorted(all_data.keys()); n = len(symbols)
     size = (n + R2_CHUNKS - 1) // R2_CHUNKS; tasks = []
     # "a" = adjusted daily VWAP per bar (null where unknown: BSE-only, days before the history).
@@ -874,9 +874,10 @@ async def upload_all_chunks(client, all_data, today):
     if va:
         have, tot = coverage(va)
         log.info(f"VWAP \"a\": {have}/{tot} bars ({(have / tot * 100) if tot else 0:.0f}%)")
+    full = {s: ({**all_data[s], "a": va[s]} if s in va else all_data[s]) for s in symbols}
     for i in range(R2_CHUNKS):
         chunk_syms = symbols[i*size:(i+1)*size]
-        chunk = {s: ({**all_data[s], "a": va[s]} if s in va else all_data[s]) for s in chunk_syms}
+        chunk = {s: full[s] for s in chunk_syms}
         payload = json.dumps({"updated":today,"chunk":i+1,"total":R2_CHUNKS,"stocks":chunk})
         tasks.append(upload_str_with_manifest(
             client, r2_upload, f"ohlc_{i+1}.json", payload,
@@ -893,6 +894,77 @@ async def upload_all_chunks(client, all_data, today):
     ))
     await asyncio.gather(*tasks)
     log.info(f"✓ {R2_CHUNKS} chunks + ohlc_index.json uploaded ({n} stocks)")
+    # the website's copy: weekly base + a small daily file of what is new since (ohlc_N.json stays as it is)
+    try:
+        await upload_ohlc_base_recent(client, full, today, force_base=force_base)
+    except Exception as e:
+        log.warning(f"  ohlc base / recent skipped: {e}")
+
+
+# ── Website OHLC: weekly base + daily "recent" (Dec 2026) ─────────────────────
+# ohlc_N.json is rewritten every day (one new candle per stock), so every visitor downloaded all 8 chunks again
+# each day. The screener now reads ohlc_base_N.json (same shape and chunks; rewritten only when a new base is
+# needed) plus ohlc_recent.json (small): for each stock the candles after the base, or its whole series when its
+# older candles changed (split / bonus rebuild, bad-tick fix, new listing); "drop" lists stocks gone since the base.
+# Every other reader (scans, chart pages, dashboard) keeps using ohlc_N.json, which is unchanged.
+# A new base: on the full run, when the base is BASE_MAX_DAYS old, the stock list changed, or recent got too big.
+OHLC_BASE_MAX_DAYS   = 7
+OHLC_RECENT_MAX_KB   = 3000
+OHLC_BASE_INDEX_FILE = "ohlc_base_index.json"
+
+def _ohlc_sig(s: dict, upto: str) -> str:
+    """Fingerprint of a stock's dates and closes up to `upto` (to see whether its older candles changed)."""
+    import hashlib
+    d = s.get("d") or []; c = s.get("c") or []
+    k = len(d)
+    while k > 0 and str(d[k - 1])[:10] > upto: k -= 1
+    raw = json.dumps([[str(x)[:10] for x in d[:k]], [round(float(x), 4) if x is not None else None for x in c[:k]]], separators=(",", ":"))
+    return hashlib.md5(raw.encode()).hexdigest()[:16]
+
+async def upload_ohlc_base_recent(client, full: dict, today: str, force_base=False) -> None:
+    symbols = sorted(full.keys()); n = len(symbols)
+    if not n: return
+    idx = None if force_base else await r2_download(client, OHLC_BASE_INDEX_FILE)
+    reason = "full run" if force_base else None
+    if not reason:
+        if not idx or not isinstance(idx.get("syms"), dict): reason = "no base yet"
+        elif (date.fromisoformat(today) - date.fromisoformat(str(idx.get("date", today))[:10])).days >= OHLC_BASE_MAX_DAYS: reason = "base is a week old"
+        elif idx.get("total") != R2_CHUNKS: reason = "chunk count changed"
+    recent = None
+    if not reason:
+        base = idx["syms"]; stocks = {}; replaced = 0
+        for sym in symbols:
+            s = full[sym]; b = base.get(sym)
+            if not b or _ohlc_sig(s, b[0]) != b[1]:
+                stocks[sym] = {"mode": "replace", **s}; replaced += 1; continue
+            d = s.get("d") or []; k = len(d)
+            while k > 0 and str(d[k - 1])[:10] > b[0]: k -= 1
+            if k < len(d):
+                stocks[sym] = {"mode": "add", **{f: (v[k:] if isinstance(v, list) and len(v) == len(d) else v) for f, v in s.items()}}
+        drop = [x for x in base if x not in full]
+        recent = json.dumps({"base_id": idx.get("base_id"), "updated": today, "stocks": stocks, "drop": drop})
+        if len(recent) / 1024 > OHLC_RECENT_MAX_KB: reason = f"recent too big ({len(recent)/1024:.0f} KB)"; recent = None
+        elif replaced > 0.2 * n: reason = f"{replaced} stocks changed"; recent = None
+    if reason:
+        base_id = f"{today}-{int(time.time())}"
+        size = (n + R2_CHUNKS - 1) // R2_CHUNKS; tasks = []
+        for i in range(R2_CHUNKS):
+            chunk = {s: full[s] for s in symbols[i*size:(i+1)*size]}
+            tasks.append(upload_str_with_manifest(client, r2_upload, f"ohlc_base_{i+1}.json",
+                json.dumps({"base_id": base_id, "updated": today, "chunk": i + 1, "total": R2_CHUNKS, "stocks": chunk}),
+                schema_v=1, extra_meta={"chunk": i + 1, "total": R2_CHUNKS, "base_id": base_id}))
+        await asyncio.gather(*tasks)
+        syms = {s: [str(full[s]["d"][-1])[:10] if full[s].get("d") else "", ""] for s in symbols}
+        for s in symbols:
+            if syms[s][0]: syms[s][1] = _ohlc_sig(full[s], syms[s][0])
+        recent = json.dumps({"base_id": base_id, "updated": today, "stocks": {}, "drop": []})
+        # the index goes last: a reader that sees the new base_id also finds the new chunks
+        await upload_str_with_manifest(client, r2_upload, "ohlc_recent.json", recent, schema_v=1, extra_meta={"base_id": base_id})
+        await r2_upload(client, OHLC_BASE_INDEX_FILE, json.dumps({"base_id": base_id, "date": today, "total": R2_CHUNKS, "syms": syms}))
+        log.info(f"✓ New OHLC base {base_id} ({reason}): {R2_CHUNKS} base chunks, empty recent")
+        return
+    await upload_str_with_manifest(client, r2_upload, "ohlc_recent.json", recent, schema_v=1, extra_meta={"base_id": idx.get("base_id")})
+    log.info(f"✓ ohlc_recent.json: {len(json.loads(recent)['stocks'])} stocks, {len(recent)/1024:.0f} KB (base {idx.get('base_id')})")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -1476,7 +1548,7 @@ async def run_full() -> None:
                 log.warning("⚠ More than 30% of stocks changed — check whether Finedge changed how it adjusts prices")
             apply_rolling_window(all_data, cutoff)
             await asyncio.gather(
-                upload_all_chunks(client, all_data, today),
+                upload_all_chunks(client, all_data, today, force_base=True),
                 upload_str_with_manifest(client, r2_upload, "ohlc_all.json",
                                           json.dumps({"updated":today,"stocks":all_data}),
                                           schema_v=1, extra_meta={"stock_count": len(all_data)}),
