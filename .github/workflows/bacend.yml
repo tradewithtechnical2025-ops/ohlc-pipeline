@@ -13,6 +13,16 @@ name: OHLC Pipeline Scans (Manual)
 # finedge_hist_test: prints what Finedge history returns for "symbols" (e.g. VEDL,ITC,532305)
 #   and compares it with the R2 data — writes nothing.
 # full: rebuilds the screener's 3-year OHLC (ohlc_*.json) from Finedge (adjusted). Uploads only at the end.
+#   Also writes a new website base (ohlc_base_*.json) and an empty ohlc_recent.json.
+# daily / today: the normal OHLC update (as in the main pipeline), for a manual data update.
+#   Both upload ohlc_*.json and refresh the website's ohlc_recent.json (or a new base when one is due).
+# ohlc_base: writes a new website base (ohlc_base_*.json + empty ohlc_recent.json) from the OHLC already on R2.
+#   Works on weekends / holidays, when daily and today skip. The data itself does not change.
+# rebase_jumps: lists stocks with a one-day close jump (x1.4 or more, or down to x0.72) in the last 250 bars
+#   — a split / bonus that was never adjusted, or a bad tick. Writes nothing.
+#   "symbols" (e.g. INTERARCH,KAPSTON) -> only those stocks; empty -> all stocks.
+# rebase_jumps_apply: the same, then rebuilds those stocks' history from Finedge (adjusted), uploads the
+#   OHLC chunks and writes chart_rebuild.json (then run the Chart Data workflow in "daily" or "rebuild" mode).
 # chart_backfill_force: rebuilds every chart/<SYM>.json (5 years) from Finedge.
 # concall_fetch: concall transcript PDFs -> zip, downloadable as the "concall-inbox" artifact.
 #   "symbols" empty = last 7 days; "5" = last 5 days; "2026-10-01" = from that date to today;
@@ -27,7 +37,12 @@ on:
         type: choice
         options:
           - status
+          - daily
+          - today
+          - ohlc_base
           - full
+          - rebase_jumps
+          - rebase_jumps_apply
           - chart_backfill_force
           - backfill_missing
           - finedge_hist_test
@@ -52,7 +67,7 @@ on:
           - user_alerts_dryrun
           - user_alerts
       symbols:
-        description: 'backfill_missing / finedge_hist_test: comma-separated symbols (e.g. INFY,TCS). concall_fetch: days back (max 7) or a date range "2026-10-01 2026-11-25". Empty = default.'
+        description: 'backfill_missing / finedge_hist_test / rebase_jumps: comma-separated symbols (e.g. INFY,TCS). concall_fetch: days back (max 7) or a date range "2026-10-01 2026-11-25". Empty = default.'
         required: false
         default: ''
         type: string
@@ -81,12 +96,16 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_PUBLIC_CHAT_ID: ${{ secrets.TELEGRAM_PUBLIC_CHAT_ID }}
+          # same as the main pipeline: today's candle from Upstox, history from Finedge
+          OHLC_TODAY_SOURCE: upstox
           MODE: ${{ inputs.mode }}
           SYMBOLS: ${{ inputs.symbols }}
         run: |
           case "$MODE" in
             chart_backfill_force) python pipeline_chart.py backfill_force ;;
             backfill_missing|finedge_hist_test|concall_fetch) python pipeline.py "$MODE" "$SYMBOLS" ;;
+            rebase_jumps) python pipeline.py rebase_jumps "$SYMBOLS" ;;
+            rebase_jumps_apply) python pipeline.py rebase_jumps "$SYMBOLS" --apply ;;
             *) python pipeline.py "$MODE" ;;
           esac
 
