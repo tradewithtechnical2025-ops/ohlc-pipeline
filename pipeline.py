@@ -348,6 +348,46 @@ def fold_muhurat_bars(all_data: dict) -> int:
             folded += 1
     return folded
 
+def drop_gap_duplicate_bars(all_data: dict) -> int:
+    """Removes copied bars on days the exchange did not trade, IN PLACE (safe on data that is uploaded back).
+    Dec 2026: ~95 stocks (mostly NSE SME) carried, from Mar 2024 to Apr 2026, every Monday / post-holiday bar
+    twice: once on its own date and once more, identical (O/H/L/C/V), on the day before (the Sunday, the holiday,
+    a Saturday before a Sunday Budget session). The extra bar shifted every "N bars back" calculation (RS, MSwing,
+    returns, EMAs) for those stocks and put Sundays into the history dates.
+    A bar goes when it equals the NEXT bar on O/H/L/C/V and it is either not a session day (weekend / NSE holiday,
+    Muhurat kept) or the next bar is on the very next calendar day. Returns the number of bars removed."""
+    removed = 0
+    for s in all_data.values():
+        ds = s.get("d") if isinstance(s, dict) else None
+        if not ds or len(ds) < 2:
+            continue
+        o, h, l, c, v = s.get("o"), s.get("h"), s.get("l"), s.get("c"), s.get("v")
+        if not (o and h and l and c):
+            continue
+        drop = []
+        for i in range(len(ds) - 1):
+            same = (o[i] == o[i + 1] and h[i] == h[i + 1] and l[i] == l[i + 1] and c[i] == c[i + 1]
+                    and (v is None or v[i] == v[i + 1]))
+            if not same:
+                continue
+            d0, d1 = str(ds[i])[:10], str(ds[i + 1])[:10]
+            try:
+                next_day = (date.fromisoformat(d1) - date.fromisoformat(d0)).days == 1
+            except ValueError:
+                continue
+            if not is_session_day(d0) or next_day:
+                drop.append(i)
+        if not drop:
+            continue
+        n = len(ds)
+        for i in reversed(drop):
+            for k in list(s.keys()):                  # every per-bar array (d, o, h, l, c, v, oi, ...)
+                if isinstance(s[k], list) and len(s[k]) == n:
+                    del s[k][i]
+            n -= 1
+        removed += len(drop)
+    return removed
+
 def last_trading_day() -> str:
     dt = date.fromisoformat(today_ist())
     for _ in range(14):
@@ -803,6 +843,8 @@ async def download_all_chunks(client, for_scan: bool = False) -> dict:
     for s in all_data.values():   # "a" (VWAP) is rebuilt at upload; the merge code works on d/o/h/l/c/v/oi only
         if isinstance(s, dict): s.pop("a", None)
     log.info(f"Master: {len(all_data)} stocks across {R2_CHUNKS} chunks")
+    _ndup = drop_gap_duplicate_bars(all_data)   # uploaded back by the callers that merge, so R2 gets cleaned too
+    if _ndup: log.info(f"🧹 Removed {_ndup} copied bar(s) on non-trading days (Sunday / holiday duplicates)")
     if for_scan:
         n = fold_muhurat_bars(all_data)
         if n: log.info(f"🪔 Muhurat: folded {n} Muhurat bar(s) into the previous session (scan view only)")
@@ -1202,6 +1244,61 @@ async def _rebase_from_finedge(client, all_data: dict, syms, today: str) -> list
     return done
 
 
+JUMP_UP, JUMP_DOWN = 1.4, 0.72  # one-day close ratio outside this = a split / bonus that was never adjusted, or a bad tick
+                                # (1:1 bonus / 2:1 split = 0.5, 1:2 bonus = 0.67; a 20% circuit cannot go past these)
+
+def _jump_days(s: dict, days: int) -> list:
+    """[(date, ratio)] of one-day close jumps in the last `days` bars of one stock."""
+    ds, c = (s or {}).get("d") or [], (s or {}).get("c") or []
+    out = []
+    for i in range(max(1, len(ds) - days), len(ds)):
+        a, b = c[i - 1], c[i]
+        if a and b:
+            r = b / a
+            if r >= JUMP_UP or r <= JUMP_DOWN: out.append((str(ds[i])[:10], round(r, 3)))
+    return out
+
+
+async def run_rebase_jumps(syms=None, days=250, apply=False) -> None:
+    """Catches corporate actions the daily check missed. That check only fires on the ex-date run itself
+    (Finedge's adjusted previous close vs our last close); a skipped run or a late Finedge adjustment leaves the
+    split / bonus unadjusted for good (Dec 2026: INTERARCH, KAPSTON, SPAL, KMEW, VGL ...).
+    Finds stocks with a one-day close jump (x1.4 or more, or down to x0.72) in the last `days` bars, or takes the
+    symbols given, and rebuilds their history from Finedge's adjusted history (same as the daily check does).
+    A jump that is still there afterwards is real (listing day, bad exchange tick) and is only reported.
+    Dry run unless --apply:  python pipeline.py rebase_jumps [SYM,SYM ...] [--days=250] [--apply]"""
+    today = today_ist()
+    async with httpx.AsyncClient() as client:
+        all_data = await download_all_chunks(client)
+        if syms:
+            cands = {x.upper(): _jump_days(all_data.get(x.upper()), days) for x in syms if x.upper() in all_data}
+        else:
+            cands = {sym: j for sym, s in all_data.items() if (j := _jump_days(s, days))}
+        log.info(f"Stocks with a one-day jump in the last {days} bars: {len(cands)}")
+        for sym, j in sorted(cands.items()):
+            log.info(f"  {sym:<14} " + ", ".join(f"{d} x{r}" for d, r in j[:4]))
+        if not cands:
+            return
+        if not apply:
+            log.info("Dry run — nothing changed. Add --apply to rebuild these from Finedge's adjusted history.")
+            return
+        rebased = await _rebase_from_finedge(client, all_data, sorted(cands), today)
+        still = {sym: j for sym in rebased if (j := _jump_days(all_data[sym], days))}
+        fixed = [sym for sym in rebased if sym not in still]
+        log.info(f"Rebuilt from Finedge: {len(rebased)} — jump gone in {len(fixed)}: {fixed[:30]}")
+        if still:
+            log.info(f"Jump still there after the rebuild (real move / listing / bad tick, left as is): " +
+                     ", ".join(f"{s} {j[0][0]} x{j[0][1]}" for s, j in sorted(still.items())[:30]))
+        missing = sorted(set(cands) - set(rebased))
+        if missing:
+            log.info(f"No Finedge history for: {missing[:30]}")
+        if rebased:
+            await upload_all_chunks(client, all_data, today)
+            await r2_upload(client, "chart_rebuild.json", json.dumps({"date": today, "symbols": rebased, "factors": {}}))
+            log.info("✓ OHLC chunks uploaded; chart_rebuild.json written (pipeline_chart.py rebuilds those chart files). "
+                     "Run ath_reset if all-time highs look wrong for these stocks.")
+
+
 async def run_today() -> None:
     status = PipelineStatus("run_today")
     try:
@@ -1304,8 +1401,24 @@ async def run_today() -> None:
         status.failure(e)
 
 
+def _history_changed(old: dict, new: dict, tol: float = CORP_ACTION_TOL) -> list:
+    """Symbols whose close on any date both histories share differs by more than `tol`
+    (a split / bonus adjusted afterwards, or a bad tick replaced)."""
+    out = []
+    for sym, n in new.items():
+        o = old.get(sym)
+        if not o or not o.get("d") or not n.get("d"): continue
+        oc = {str(d)[:10]: c for d, c in zip(o["d"], o["c"]) if c}
+        for d, c in zip(n["d"], n["c"]):
+            p = oc.get(str(d)[:10])
+            if p and c and abs(c / p - 1) > tol:
+                out.append(sym); break
+    return sorted(out)
+
+
 async def run_full() -> None:
     status = PipelineStatus("run_full")
+    changed = []
     try:
         today = today_ist() if is_session_day(today_ist()) else last_trading_day()
         start = (date.fromisoformat(today) - timedelta(days=ROLLING_DAYS)).isoformat()
@@ -1336,11 +1449,18 @@ async def run_full() -> None:
             # Keep what R2 already has AFTER the history's last day (today's / a Muhurat candle from Upstox,
             # which Finedge may not have yet), and a stock that got no history at all keeps its old series.
             old = await download_all_chunks(client)
-            kept_days = kept_stocks = 0
+            changed = _history_changed(old, all_data)   # before the R2 candles below are added back
+            universe = {sym for sym, _ in all_sym_list}
+            recent = (date.fromisoformat(today) - timedelta(days=10)).isoformat()
+            kept_days = kept_stocks = kept_other = 0
             for sym, o in old.items():
                 if not o or not o.get("d"): continue
                 if sym not in all_data:
                     if sym in failed: all_data[sym] = o; kept_stocks += 1
+                    elif sym not in universe and str(o["d"][-1])[:10] >= recent:
+                        # not in the stock list but still updated (indices such as NIF* / SNSX* added by
+                        # another job): keep it. A stale one (delisted) is dropped as before.
+                        all_data[sym] = o; kept_other += 1
                     continue
                 last = all_data[sym]["d"][-1]
                 extra = [{k: o[k][i] for k in ("d", "o", "h", "l", "c", "v", "oi") if k in o} for i, d in enumerate(o["d"]) if d > last]
@@ -1348,7 +1468,12 @@ async def run_full() -> None:
                     c.setdefault("oi", 0)
                     for k in all_data[sym]: all_data[sym][k].append(c.get(k))
                 kept_days += len(extra)
-            log.info(f"Kept from R2: {kept_days} newer candle(s), {kept_stocks} stock(s) with no new history")
+            log.info(f"Kept from R2: {kept_days} newer candle(s), {kept_stocks} stock(s) with no new history, "
+                     f"{kept_other} other symbol(s) outside the stock list (indices)")
+            log.info(f"History changed (split / bonus / fixed tick) in {len(changed)} stock(s): {changed[:30]}"
+                     f"{' …' if len(changed) > 30 else ''}")
+            if len(changed) > 0.3 * len(all_data):
+                log.warning("⚠ More than 30% of stocks changed — check whether Finedge changed how it adjusts prices")
             apply_rolling_window(all_data, cutoff)
             await asyncio.gather(
                 upload_all_chunks(client, all_data, today),
@@ -1356,8 +1481,19 @@ async def run_full() -> None:
                                           json.dumps({"updated":today,"stocks":all_data}),
                                           schema_v=1, extra_meta={"stock_count": len(all_data)}),
             )
+            if changed:
+                # Chart files of these stocks are rebuilt by pipeline_chart.py
+                await r2_upload(client, "chart_rebuild.json", json.dumps({"date": today, "symbols": changed, "factors": {}}))
+                # Their all-time high may be from the unadjusted price: drop it so ath_backfill recomputes only these
+                ath_data = await r2_download_ath(client)
+                dropped = [sym for sym in changed if ath_data.pop(sym, None) is not None]
+                if dropped:
+                    await r2_upload_ath(client, ath_data, today)
+                log.info(f"✓ chart_rebuild.json written ({len(changed)}); ATH cleared for {len(dropped)} — recomputing")
         status.success()
         log.info("━━━ Full load complete ━━━")
+        if changed:
+            await run_ath_backfill()
     except Exception as e:
         status.failure(e)
 
@@ -4332,6 +4468,8 @@ async def run_ep_scan() -> None:
                 if isinstance(res,Exception): log.warning(f"  ohlc_{i+1}.json error: {res}")
                 elif res and "stocks" in res: all_data.update(res["stocks"])
             log.info(f"Loaded {len(all_data)} stocks")
+            _ndup = drop_gap_duplicate_bars(all_data)   # Sunday / holiday copies (see drop_gap_duplicate_bars)
+            if _ndup: log.info(f"🧹 Removed {_ndup} copied bar(s) on non-trading days (Sunday / holiday duplicates)")
             _nfold = fold_muhurat_bars(all_data)   # scan view only — ep_scan never uploads OHLC back
             if _nfold: log.info(f"🪔 Muhurat: folded {_nfold} Muhurat bar(s) into the previous session (scan view only)")
 
@@ -8905,6 +9043,10 @@ if __name__ == "__main__":
             asyncio.run(run_ledger_backfill(_a[0] if len(_a) > 0 else None, _a[1] if len(_a) > 1 else None,
                                             force="--force" in sys.argv))
         case "history_cleanup": asyncio.run(run_history_cleanup(apply="--apply" in sys.argv))   # dry run unless --apply
+        case "rebase_jumps":   # dry run unless --apply; optional symbols (comma / space separated) and --days=N
+            _syms = [x for a in sys.argv[2:] if not a.startswith("--") for x in re.split(r"[,\s]+", a) if x]
+            _days = next((int(a.split("=", 1)[1]) for a in sys.argv[2:] if a.startswith("--days=") and a.split("=", 1)[1].isdigit()), 250)
+            asyncio.run(run_rebase_jumps(_syms or None, _days, apply="--apply" in sys.argv))
         case "preset_alerts": asyncio.run(run_preset_alerts())   # --force: resend today (testing)
         case "preset_alerts_dryrun": asyncio.run(run_preset_alerts(dry_run=True))
         case "user_alerts": asyncio.run(run_user_alerts())
