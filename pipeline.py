@@ -1371,6 +1371,23 @@ async def run_rebase_jumps(syms=None, days=250, apply=False) -> None:
                      "Run ath_reset if all-time highs look wrong for these stocks.")
 
 
+async def run_ohlc_base() -> None:
+    """Writes a new website base (ohlc_base_N.json + an empty ohlc_recent.json) from the OHLC already on R2 —
+    for a day the daily / today runs skip (weekend, holiday). The data itself does not change; ohlc_N.json is
+    uploaded again from the same data.  python pipeline.py ohlc_base"""
+    status = PipelineStatus("run_ohlc_base")
+    try:
+        today = today_ist() if is_session_day(today_ist()) else last_trading_day()
+        async with httpx.AsyncClient() as client:
+            all_data = await download_all_chunks(client)
+            if not all_data: raise RuntimeError("no OHLC on R2")
+            log.info(f"Loaded {len(all_data)} stocks — writing a new base as of {today}")
+            await upload_all_chunks(client, all_data, today, force_base=True)
+        status.success()
+    except Exception as e:
+        status.failure(e)
+
+
 async def run_today() -> None:
     status = PipelineStatus("run_today")
     try:
@@ -9079,6 +9096,7 @@ if __name__ == "__main__":
     match mode:
         case "daily":         asyncio.run(run_daily())
         case "today":         asyncio.run(run_today())
+        case "ohlc_base":     asyncio.run(run_ohlc_base())
         case "full":          asyncio.run(run_full())
         case "backfill_missing":
             asyncio.run(run_backfill_missing(sys.argv[2] if len(sys.argv) > 2 else None))
