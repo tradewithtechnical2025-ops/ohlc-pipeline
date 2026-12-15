@@ -1006,43 +1006,38 @@ async def fetch_parse_upload_one_history(client, sem, i, total, symbol, meta, da
 def compute_weekly_return(history):
     """
     1-week return — Finedge's price-returns API has no 1W period at all,
-    so it's derived locally. Uses the SAME convention as the rest of this
-    codebase's "weekly" logic (pipeline.py's _resample_weekly / Weekly IB /
-    Weekly NR7 detectors): group daily candles by ISO calendar week
-    (year, week_number) and take the LAST trading day's close within each
-    week as that week's close.
+    so it's derived locally.
 
-    Return = latest close vs. the close of the last trading day in the
-    PREVIOUS completed ISO week — i.e. "this week so far" vs "last week".
+    Dec 2026: a ROLLING week, the same rule as the stocks' 1W in pipeline.py
+    (wg1): latest close vs. the last close on or before 7 calendar days
+    earlier. It used to be "this ISO week so far" (vs. last Friday's close),
+    which made 1W equal to 1D on every Monday, and a 2-day return on Tuesday.
 
-    This is naturally holiday-safe: a short week (e.g. Friday off) simply
-    ends on whichever day actually traded last (Thursday) — there's no
-    fixed "7 days" or "5 trading days" assumption anywhere.
+    Holiday-safe: if the day 7 days back was a holiday or weekend, the last
+    trading day before it is used. "d" is that base date.
     """
     if not history:
         return None
-    rows = sorted(
-        (r for r in history if r.get("date") and r.get("close") is not None),
-        key=lambda r: r["date"]
-    )
+    rows = []
+    for r in history:
+        if not r.get("date") or r.get("close") is None:
+            continue
+        try:
+            rows.append((date.fromisoformat(r["date"][:10]), r))
+        except (ValueError, TypeError):
+            continue
+    rows.sort(key=lambda x: x[0])
     if len(rows) < 2:
         return None
 
-    week_last = {}  # (iso_year, iso_week) -> {"close":..., "date":...}
-    for r in rows:
-        try:
-            d = date.fromisoformat(r["date"][:10])
-        except (ValueError, TypeError):
-            continue
-        week_last[d.isocalendar()[:2]] = {"close": r["close"], "date": r["date"]}
-
-    weeks_sorted = sorted(week_last.keys())
-    if len(weeks_sorted) < 2:
-        return None
-
-    latest = rows[-1]
-    base = week_last[weeks_sorted[-2]]  # last trading day of the previous completed week
-    if not base.get("close"):
+    last_d, latest = rows[-1]
+    cutoff = last_d - timedelta(days=7)
+    base = None
+    for d, r in reversed(rows[:-1]):
+        if d <= cutoff:
+            base = r
+            break
+    if base is None or not base.get("close"):
         return None
     pct = round((latest["close"] - base["close"]) / base["close"] * 100, 2)
     return {"v": pct, "d": base["date"]}
