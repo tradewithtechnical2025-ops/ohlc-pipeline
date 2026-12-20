@@ -355,8 +355,31 @@ def drop_gap_duplicate_bars(all_data: dict) -> int:
     a Saturday before a Sunday Budget session). The extra bar shifted every "N bars back" calculation (RS, MSwing,
     returns, EMAs) for those stocks and put Sundays into the history dates.
     A bar goes when it equals the NEXT bar on O/H/L/C/V and it is either not a session day (weekend / NSE holiday,
-    Muhurat kept) or the next bar is on the very next calendar day. Returns the number of bars removed."""
+    Muhurat kept) or the next bar is on the very next calendar day.
+    Dec 2026 (2): ~125 more stocks carry the same copy BEFORE a split / bonus / dividend adjustment: O/H/L/C are the
+    next bar's times one factor (x1.4, x1.1334, x0.9995 ...) and the volume is adjusted or not, so the exact test
+    misses them. Such a bar goes too when it sits on an off day, the next bar is at most 4 days later, all four
+    prices have the same ratio to the next bar (within 0.2%) and it is not a one-price bar (O=H=L=C: a stock locked
+    in a circuit moves by one ratio every day, e.g. BSE upper-circuit stocks on the 1 Feb 2026 Budget Sunday).
+    "Off day" = not a session day, or a day on which fewer than 20% of the usual number of stocks have a bar
+    (catches holidays missing from nse_holidays.json, e.g. 25 Dec 2024). Muhurat days are never off days.
+    Returns the number of bars removed."""
     removed = 0
+    per_day: dict[str, int] = {}
+    for s in all_data.values():
+        ds = s.get("d") if isinstance(s, dict) else None
+        for d in ds or []:
+            k = str(d)[:10]
+            per_day[k] = per_day.get(k, 0) + 1
+    counts = sorted(per_day.values())
+    thin_below = counts[len(counts) // 2] * 0.2 if counts else 0
+
+    def off_day(d: str) -> bool:
+        return not is_muhurat_day(d) and (not is_trading_day(d) or per_day.get(d, 0) < thin_below)
+
+    def pos(x) -> bool:
+        return isinstance(x, (int, float)) and x > 0
+
     for s in all_data.values():
         ds = s.get("d") if isinstance(s, dict) else None
         if not ds or len(ds) < 2:
@@ -366,16 +389,24 @@ def drop_gap_duplicate_bars(all_data: dict) -> int:
             continue
         drop = []
         for i in range(len(ds) - 1):
-            same = (o[i] == o[i + 1] and h[i] == h[i + 1] and l[i] == l[i + 1] and c[i] == c[i + 1]
-                    and (v is None or v[i] == v[i + 1]))
-            if not same:
-                continue
             d0, d1 = str(ds[i])[:10], str(ds[i + 1])[:10]
             try:
-                next_day = (date.fromisoformat(d1) - date.fromisoformat(d0)).days == 1
+                gap = (date.fromisoformat(d1) - date.fromisoformat(d0)).days
             except ValueError:
                 continue
-            if not is_session_day(d0) or next_day:
+            same = (o[i] == o[i + 1] and h[i] == h[i + 1] and l[i] == l[i + 1] and c[i] == c[i + 1]
+                    and (v is None or v[i] == v[i + 1]))
+            if same:
+                if off_day(d0) or gap == 1:
+                    drop.append(i)
+                continue
+            # the copy before an adjustment: one ratio for all four prices
+            if gap > 4 or not off_day(d0) or h[i] == l[i]:
+                continue
+            if not all(pos(a[i]) and pos(a[i + 1]) for a in (o, h, l, c)):
+                continue
+            r = [a[i] / a[i + 1] for a in (o, h, l, c)]
+            if max(r) / min(r) <= 1.002:
                 drop.append(i)
         if not drop:
             continue
